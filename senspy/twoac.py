@@ -179,6 +179,50 @@ def _profile_nll_2ac(data: np.ndarray, d_prime: float) -> float:
     return float(fit.fun)
 
 
+def _binomial_deviance_part(
+    count: float, expected: float, residual: float, total: float, log_prob: float
+) -> float:
+    if count == 0.0:
+        return expected
+    if abs(residual) < 1e-3 * expected:
+        t = residual / expected
+        # Expansion of (1 + t) * log1p(t) - t about zero.
+        return residual * t * (
+            1 / 2 - t * (1 / 6 - t * (1 / 12 - t * (1 / 20 - t / 30)))
+        )
+    return count * (math.log(count / total) - log_prob) - residual
+
+
+def _zero_middle_deviance(data: np.ndarray, d_prime: float) -> tuple[float, float]:
+    """Return the binomial deviance and signed right-count residual at tau=0."""
+    left, right = float(data[0]), float(data[2])
+    total = left + right
+    z = d_prime / math.sqrt(2)
+    log_left = float(special.log_ndtr(-z))
+    log_right = float(special.log_ndtr(z))
+    if abs(d_prime) < 0.5:
+        # Separate the small shift from one half before computing the residual.
+        shift = (total / 2) * math.erf(d_prime / 2)
+        expected_left, expected_right = total / 2 - shift, total / 2 + shift
+        residual = (right - left) / 2 - shift
+    else:
+        tail = float(special.ndtr(-abs(z)))
+        small = total * tail if tail else math.exp(
+            math.log(total) + min(log_left, log_right)
+        )
+        if d_prime > 0:
+            expected_left, expected_right = small, total - small
+            residual = small - left
+        else:
+            expected_left, expected_right = total - small, small
+            residual = right - small
+    deviance = 2 * (
+        _binomial_deviance_part(left, expected_left, -residual, total, log_left)
+        + _binomial_deviance_part(right, expected_right, residual, total, log_right)
+    )
+    return max(0.0, deviance), residual
+
+
 def _estimate_2ac(data: np.ndarray, compute_vcov: bool = True) -> dict:
     """Estimate parameters of the 2-AC model.
 
@@ -340,6 +384,9 @@ def _lr_test_2ac(
                     for count in (left, right) if count > 0
                 ))
             lroot = math.copysign(math.sqrt(lr), t)
+    elif x[1] == 0:
+        lr, residual = _zero_middle_deviance(x, d_prime_0)
+        lroot = math.copysign(math.sqrt(lr), residual)
     else:
         est = _estimate_2ac(data, compute_vcov=False)
         d_prime_hat = est["coefficients"][1, 0]
@@ -406,11 +453,19 @@ def _profile_confint_2ac(
     if not np.isfinite(d_prime_hat):
         return np.array([np.nan, np.nan])
     cutoff = float(stats.chi2.ppf(level, 1))
+    zero_middle = data[1] == 0
 
     def objective(d_prime: float) -> float:
+        if zero_middle:
+            return _zero_middle_deviance(data, d_prime)[0] - cutoff
         return 2 * (log_lik_max + _profile_nll_2ac(data, d_prime)) - cutoff
 
+    xtol = np.finfo(float).tiny if zero_middle else 2e-12
     initial_step = se_d_prime if se_d_prime is not None and se_d_prime > 0 else 1.0
+    if zero_middle:
+        # The smaller bin gives the scale for bracketing a narrow interval.
+        smaller_count = float(min(data[0], data[2]))
+        initial_step = max(1.0 / math.sqrt(smaller_count), math.ulp(d_prime_hat))
     if not np.isfinite(initial_step):
         initial_step = 1.0
     limits = []
@@ -420,7 +475,7 @@ def _profile_confint_2ac(
             end = d_prime_hat + side * step
             if objective(end) >= 0:
                 lo, hi = sorted((d_prime_hat, end))
-                limits.append(float(optimize.brentq(objective, lo, hi)))
+                limits.append(float(optimize.brentq(objective, lo, hi, xtol=xtol)))
                 break
             step *= 2
         else:

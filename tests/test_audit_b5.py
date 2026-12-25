@@ -5,7 +5,7 @@ from itertools import permutations
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.stats import binom, norm
+from scipy.stats import binom, chi2, norm
 
 from senspy import (
     discrim,
@@ -156,8 +156,6 @@ def test_negative_likelihood_ratio_warns_and_returns_zero(monkeypatch):
 def test_2ac_small_threshold_profile_hits_both_likelihood_limits(monkeypatch):
     from importlib import import_module
 
-    from scipy.stats import chi2
-
     model = import_module("senspy.twoac")
     counts = [100_000, 1, 100_000]
     fit = twoac(counts)
@@ -279,3 +277,36 @@ def test_twoac_near_ties_match_sensr_at_large_counts() -> None:
     far = twoac([1e15, 0, 1e15 + 86e6])
     assert far.p_value == pytest.approx(0.054477736672178034, abs=1e-12)
     assert twoac([1.1e9 + 1, 0, 1.1e9]).stat_value == -first.stat_value
+
+
+@pytest.mark.parametrize(
+    ("counts", "null", "deviance", "p_value"),
+    [
+        ([1e15, 0, 1e15 + 86e6], 1e-10, 3.688302146346984, 0.054795367933699),
+        ([4e15, 0, 4e15 + 1e8], 2e-8, 0.011833298704501, 0.913376220635521),
+    ],
+)
+def test_twoac_zero_middle_stable_deviance_for_test_and_ci(
+    counts: list[float], null: float, deviance: float, p_value: float
+) -> None:
+    fit = twoac(counts, d_prime_0=null)
+    assert fit.stat_value is not None and fit.stat_value > 0
+    assert fit.stat_value**2 == pytest.approx(deviance, abs=1e-12)
+    assert fit.p_value == pytest.approx(p_value, abs=1e-12)
+
+    assert fit.confint is not None
+    lo, hi = fit.confint
+    assert lo < fit.d_prime < hi
+    cutoff = chi2.ppf(fit.conf_level, 1)
+    for endpoint, sign in ((lo, 1), (hi, -1)):
+        at_endpoint = twoac(counts, d_prime_0=endpoint)
+        assert at_endpoint.stat_value == pytest.approx(
+            sign * np.sqrt(cutoff), abs=1e-10
+        )
+
+
+def test_twoac_balanced_counts_bracket_a_narrow_profile_interval() -> None:
+    count = 1e60
+    fit = twoac([count, 0, count])
+    half_width = np.sqrt(chi2.ppf(fit.conf_level, 1) * np.pi / (2 * count))
+    assert_allclose(fit.confint, [-half_width, half_width], rtol=1e-12, atol=0)
