@@ -35,8 +35,8 @@ print(senspy.__version__)
 
 ## Optional Dependencies
 
-For development:
+From a local checkout, install the test dependencies with the package.
 
 ```bash
-pip install senspy[dev]
+pip install -e . pytest pytest-cov hypothesis
 ```

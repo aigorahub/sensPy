@@ -69,6 +69,7 @@ class TestDoubleTwoAFC:
         # At d=sqrt(2), Phi(1) ≈ 0.8413, so P ≈ 0.8413^2 ≈ 0.7078
         link = double_twoafc_link()
         from scipy import stats
+
         d = np.sqrt(2)
         expected = stats.norm.cdf(1) ** 2
         assert_allclose(link.linkinv(d), expected, rtol=1e-6)
@@ -192,13 +193,24 @@ class TestDoubleTetrad:
 class TestGetDoubleLink:
     """Tests for get_double_link factory function."""
 
-    @pytest.mark.parametrize("method", [
-        "double_twoAFC", "doubletwoAFC", "double-twoAFC", "double2afc",
-        "double_duotrio", "doubleduotrio",
-        "double_triangle", "doubletriangle",
-        "double_threeAFC", "doublethreeAFC", "double3afc",
-        "double_tetrad", "doubletetrad",
-    ])
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "double_twoAFC",
+            "doubletwoAFC",
+            "double-twoAFC",
+            "double2afc",
+            "double_duotrio",
+            "doubleduotrio",
+            "double_triangle",
+            "doubletriangle",
+            "double_threeAFC",
+            "doublethreeAFC",
+            "double3afc",
+            "double_tetrad",
+            "doubletetrad",
+        ],
+    )
     def test_valid_methods(self, method):
         """Test that valid method names work."""
         link = get_double_link(method)
@@ -242,34 +254,44 @@ class TestDoubleLinksConsistency:
         assert np.all(probs <= 1.0)
 
 
-class TestDoubleLinksGoldenValidation:
-    """Golden validation tests against R sensR values."""
+@pytest.mark.parametrize(
+    "method", ["twoafc", "duotrio", "triangle", "threeafc", "tetrad"]
+)
+def test_double_links_against_sensr(method):
+    from senspy import psy_deriv, psy_fun, psy_inv
 
-    @pytest.mark.parametrize("method,link_func", [
-        ("double_twoAFC", double_twoafc_link),
-        ("double_duotrio", double_duotrio_link),
-        ("double_triangle", double_triangle_link),
-        ("double_threeAFC", double_threeafc_link),
-        ("double_tetrad", double_tetrad_link),
-    ])
-    def test_golden_values(self, method, link_func):
-        """Test against R sensR golden values."""
-        golden = GOLDEN["links"]["double_links"][method]
-        link = link_func()
+    data = GOLDEN["double_links"]
+    forward = data["psy_fun"][method]
+    inverse = data["psy_inv"][method]
+    derivative = data["psy_deriv"][method]
+    assert_allclose(
+        psy_fun(forward["d_prime"], method, double=True),
+        forward["expected_pc"],
+        atol=1e-6,
+        rtol=0,
+    )
+    assert_allclose(
+        psy_inv(inverse["pc"], method, double=True),
+        inverse["expected_d_prime"],
+        atol=1e-5,
+        rtol=0,
+    )
+    assert_allclose(
+        psy_deriv(derivative["d_prime"], method, double=True),
+        derivative["expected_deriv"],
+        atol=1e-6,
+        rtol=0,
+    )
 
-        for d, expected_p in zip(golden["d_prime"], golden["expected_pc"]):
-            computed_p = link.linkinv(d)
-            assert_allclose(
-                computed_p, expected_p, rtol=1e-6,
-                err_msg=f"{method} at d'={d}: expected {expected_p}, got {computed_p}"
-            )
 
-@pytest.mark.parametrize("name", ["twoafc", "duotrio", "triangle", "threeafc", "tetrad"])
+@pytest.mark.parametrize(
+    "name", ["twoafc", "duotrio", "triangle", "threeafc", "tetrad"]
+)
 def test_double_protocol_api(name):
     from senspy import betabin, discrim, psy_deriv, psy_fun, psy_inv, rescale
     from senspy.links import get_link
 
-    eta = np.array([[0., 1.], [2., 3.]])
+    eta = np.array([[0.0, 1.0], [2.0, 3.0]])
     single = psy_fun(eta, name)
     double = psy_fun(eta, name, double=True)
     assert_allclose(double, single**2, atol=1e-14)
@@ -279,11 +301,13 @@ def test_double_protocol_api(name):
         2 * single * psy_deriv(eta, name),
         atol=1e-12,
     )
-    assert get_link(name, double=True).p_guess == get_link(name).p_guess**2
+    assert get_link(name, double=True).p_guess == get_link(name).p_guess ** 2
     fit = discrim(7, 10, method=name, double=True)
     assert fit.double
-    assert fit.d_prime == pytest.approx(psy_inv(.7, name, double=True)[0])
-    assert rescale(pc=.7, method=name, double=True).d_prime == pytest.approx(fit.d_prime)
+    assert fit.d_prime == pytest.approx(psy_inv(0.7, name, double=True)[0])
+    assert rescale(pc=0.7, method=name, double=True).d_prime == pytest.approx(
+        fit.d_prime
+    )
 
     bb = betabin([[2, 10], [5, 10], [9, 10]], method=name, double=True, vcov=False)
     assert bb.double
@@ -295,9 +319,9 @@ def test_double_link_return_shapes_and_exact_right_derivatives():
     two = double_twoafc_link()
     three = double_threeafc_link()
     for function in (two.linkinv, two.linkfun, two.mu_eta):
-        assert isinstance(function(.5), float)
-        assert function(np.array([.5])).shape == (1,)
-        assert function(np.full((2, 2), .5)).shape == (2, 2)
-    assert two.mu_eta(0.) == pytest.approx(1 / (2*np.sqrt(np.pi)))
-    assert three.mu_eta(0.) == pytest.approx(1 / (3*np.sqrt(np.pi)))
+        assert isinstance(function(0.5), float)
+        assert function(np.array([0.5])).shape == (1,)
+        assert function(np.full((2, 2), 0.5)).shape == (2, 2)
+    assert two.mu_eta(0.0) == pytest.approx(1 / (2 * np.sqrt(np.pi)))
+    assert three.mu_eta(0.0) == pytest.approx(1 / (3 * np.sqrt(np.pi)))
     assert np.isfinite(two.linkfun(np.nextafter(1.0, 0.0)))

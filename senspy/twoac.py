@@ -61,12 +61,12 @@ class TwoACResult:
     @property
     def tau(self) -> float:
         """Threshold parameter estimate."""
-        return self.coefficients[0, 0]
+        return float(self.coefficients[0, 0])
 
     @property
     def d_prime(self) -> float:
         """D-prime estimate."""
-        return self.coefficients[1, 0]
+        return float(self.coefficients[1, 0])
 
     @property
     def se_tau(self) -> float | None:
@@ -98,23 +98,31 @@ class TwoACResult:
             lines.append("")
             stat_name = "likelihood root" if self.statistic == "likelihood" else "Wald"
             lines.append(
-                f"Two-sided {self.conf_level * 100:.1f}% confidence interval for d-prime "
+                f"Two-sided {self.conf_level * 100:.1f}% confidence interval "
+                "for d-prime "
                 f"based on the {stat_name} statistic:"
             )
-            lines.append(f"  Lower: {self.confint[0]:.4f}  Upper: {self.confint[1]:.4f}")
+            lines.append(
+                f"  Lower: {self.confint[0]:.4f}  Upper: {self.confint[1]:.4f}"
+            )
 
         # Significance test
         if self.stat_value is not None and self.p_value is not None:
             lines.append("")
             lines.append("Significance test:")
             stat_name = "Likelihood root" if self.statistic == "likelihood" else "Wald"
-            lines.append(f"  {stat_name} statistic = {self.stat_value:.4f}, p-value = {self.p_value:.4g}")
+            lines.append(
+                f"  {stat_name} statistic = {self.stat_value:.4f}, "
+                f"p-value = {self.p_value:.4g}"
+            )
             alt_text = {
                 "two.sided": "different from",
                 "less": "less than",
                 "greater": "greater than",
             }[self.alternative]
-            lines.append(f"  Alternative hypothesis: d-prime is {alt_text} {self.d_prime_0}")
+            lines.append(
+                f"  Alternative hypothesis: d-prime is {alt_text} {self.d_prime_0}"
+            )
 
         return "\n".join(lines)
 
@@ -237,7 +245,9 @@ def _estimate_2ac(data: np.ndarray, compute_vcov: bool = True) -> dict:
     return result
 
 
-def _compute_hessian_2ac(tau: float, d_prime: float, data: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+def _compute_hessian_2ac(
+    tau: float, d_prime: float, data: np.ndarray, eps: float = 1e-5
+) -> np.ndarray:
     """Compute Hessian of negative log-likelihood numerically.
 
     Uses central differences with bounds checking to ensure tau remains positive
@@ -286,9 +296,13 @@ def _compute_hessian_2ac(tau: float, d_prime: float, data: np.ndarray, eps: floa
 
             # Check for invalid values
             if any(np.isinf([nll_pp, nll_pm, nll_mp, nll_mm])):
-                raise ValueError("Hessian computation encountered invalid likelihood values")
+                raise ValueError(
+                    "Hessian computation encountered invalid likelihood values"
+                )
 
-            hess[i, j] = (nll_pp - nll_pm - nll_mp + nll_mm) / (4 * eps_vec[i] * eps_vec[j])
+            hess[i, j] = (nll_pp - nll_pm - nll_mp + nll_mm) / (
+                4 * eps_vec[i] * eps_vec[j]
+            )
             hess[j, i] = hess[i, j]
 
     return hess
@@ -376,9 +390,9 @@ def _profile_confint_2ac(
     def objective(d_prime: float) -> float:
         return 2 * (log_lik_max + _profile_nll_2ac(data, d_prime)) - cutoff
 
-    initial_step = se_d_prime if se_d_prime is not None and se_d_prime > 0 else 1.
+    initial_step = se_d_prime if se_d_prime is not None and se_d_prime > 0 else 1.0
     if not np.isfinite(initial_step):
-        initial_step = 1.
+        initial_step = 1.0
     limits = []
     for side in (-1, 1):
         step = initial_step
@@ -390,7 +404,9 @@ def _profile_confint_2ac(
                 break
             step *= 2
         else:
-            warnings.warn("Could not bracket a 2-AC profile interval endpoint", stacklevel=2)
+            warnings.warn(
+                "Could not bracket a 2-AC profile interval endpoint", stacklevel=2
+            )
             limits.append(np.nan)
     return np.asarray(limits)
 
@@ -454,7 +470,11 @@ def twoac(
         raise ValueError("'statistic' must be 'likelihood' or 'wald'")
 
     alternative = alternative.lower().replace("-", ".").replace("_", ".")
-    if alternative not in ("two.sided", "less", "greater"):
+    if (
+        alternative != "two.sided"
+        and alternative != "less"
+        and alternative != "greater"
+    ):
         raise ValueError("'alternative' must be 'two.sided', 'less', or 'greater'")
 
     if not 0 < conf_level < 1:
@@ -486,7 +506,7 @@ def twoac(
         wald_stat = (d_prime - d_prime_0) / se_d_prime
         result.stat_value = wald_stat
         p_val = normal_pvalue(wald_stat, alternative)
-        result.p_value = float(p_val) if np.ndim(p_val) == 0 else float(p_val[0])
+        result.p_value = float(p_val.item())
 
     # Compute confidence interval
     if est["vcov"] is not None:

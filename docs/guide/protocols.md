@@ -120,7 +120,7 @@ At the same d-prime, protocols with lower guessing probability require higher di
 Convert between proportion correct (Pc), proportion discriminating (Pd), and d-prime:
 
 ```python
-from senspy import psy_fun, psy_inv, pc_to_pd, pd_to_pc
+from senspy import pc_to_pd, psy_fun, psy_inv
 
 # d-prime to proportion correct
 pc = psy_fun(d_prime=1.5, method="triangle")
@@ -129,5 +129,5 @@ pc = psy_fun(d_prime=1.5, method="triangle")
 d_prime = psy_inv(pc=0.6, method="triangle")
 
 # proportion correct to proportion discriminating
-pd = pc_to_pd(pc=0.6, method="triangle")
+pd = pc_to_pd(pc=0.6, p_guess=1 / 3)
 ```

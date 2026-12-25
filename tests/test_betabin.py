@@ -3,9 +3,8 @@
 import numpy as np
 import pytest
 
-from senspy import betabin, BetaBinomialResult, BetaBinomialSummary
+from senspy import BetaBinomialResult, betabin
 from senspy.core.types import Protocol
-
 
 # Test data from sensR documentation
 TEST_X = np.array([3, 2, 6, 8, 3, 4, 6, 0, 9, 9, 0, 2, 1, 2, 8, 9, 5, 7])
@@ -307,16 +306,26 @@ class TestBetabinGoldenValidation:
 
         # Check coefficients
         assert result.mu == pytest.approx(expected["coefficients"]["mu"], rel=1e-4)
-        assert result.gamma == pytest.approx(expected["coefficients"]["gamma"], rel=1e-4)
+        assert result.gamma == pytest.approx(
+            expected["coefficients"]["gamma"], rel=1e-4
+        )
 
         # Check log-likelihood
-        assert result.log_likelihood == pytest.approx(expected["log_likelihood"], rel=1e-3)
+        assert result.log_likelihood == pytest.approx(
+            expected["log_likelihood"], rel=1e-3
+        )
 
         # Check summary values
         summary = result.summary()
-        assert summary.estimates["pc"] == pytest.approx(expected["summary"]["pc"], rel=1e-3)
-        assert summary.estimates["pd"] == pytest.approx(expected["summary"]["pd"], rel=1e-3)
-        assert summary.estimates["d_prime"] == pytest.approx(expected["summary"]["d_prime"], rel=1e-3)
+        assert summary.estimates["pc"] == pytest.approx(
+            expected["summary"]["pc"], rel=1e-3
+        )
+        assert summary.estimates["pd"] == pytest.approx(
+            expected["summary"]["pd"], rel=1e-3
+        )
+        assert summary.estimates["d_prime"] == pytest.approx(
+            expected["summary"]["d_prime"], rel=1e-3
+        )
 
     def test_uncorrected_duotrio_matches_sensr(self, golden_betabin_data):
         """Test un-corrected duotrio matches sensR."""
@@ -327,8 +336,12 @@ class TestBetabinGoldenValidation:
         result = betabin(TEST_DATA, method="duotrio", corrected=False)
 
         assert result.mu == pytest.approx(expected["coefficients"]["mu"], rel=1e-4)
-        assert result.gamma == pytest.approx(expected["coefficients"]["gamma"], rel=1e-4)
-        assert result.log_likelihood == pytest.approx(expected["log_likelihood"], rel=1e-3)
+        assert result.gamma == pytest.approx(
+            expected["coefficients"]["gamma"], rel=1e-4
+        )
+        assert result.log_likelihood == pytest.approx(
+            expected["log_likelihood"], rel=1e-3
+        )
 
     def test_corrected_triangle_matches_sensr(self, golden_betabin_data):
         """Test corrected triangle matches sensR."""
@@ -339,4 +352,6 @@ class TestBetabinGoldenValidation:
         result = betabin(TEST_DATA, method="triangle", corrected=True)
 
         assert result.mu == pytest.approx(expected["coefficients"]["mu"], rel=1e-4)
-        assert result.gamma == pytest.approx(expected["coefficients"]["gamma"], rel=1e-4)
+        assert result.gamma == pytest.approx(
+            expected["coefficients"]["gamma"], rel=1e-4
+        )

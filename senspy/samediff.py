@@ -48,12 +48,12 @@ class SameDiffResult:
     @property
     def tau(self) -> float:
         """Threshold parameter estimate."""
-        return self.coefficients[0, 0]
+        return float(self.coefficients[0, 0])
 
     @property
     def delta(self) -> float:
         """Delta (d-prime) estimate."""
-        return self.coefficients[1, 0]
+        return float(self.coefficients[1, 0])
 
     @property
     def se_tau(self) -> float | None:
@@ -71,7 +71,10 @@ class SameDiffResult:
         """Format result as string."""
         lines = []
         lines.append("Same-Different Test Results")
-        lines.append(f"Data: ss={self.data[0]}, ds={self.data[1]}, sd={self.data[2]}, dd={self.data[3]}")
+        lines.append(
+            f"Data: ss={self.data[0]}, ds={self.data[1]}, "
+            f"sd={self.data[2]}, dd={self.data[3]}"
+        )
         lines.append("")
 
         # Coefficients table
@@ -79,8 +82,16 @@ class SameDiffResult:
         tau_se = f"{self.se_tau:.4f}" if self.se_tau is not None else "NA"
         delta_se = f"{self.se_delta:.4f}" if self.se_delta is not None else "NA"
 
-        tau_str = f"{self.tau:.4f}" if np.isfinite(self.tau) else ("Inf" if self.tau > 0 else "-Inf")
-        delta_str = f"{self.delta:.4f}" if np.isfinite(self.delta) else ("Inf" if self.delta > 0 else "NA" if np.isnan(self.delta) else "-Inf")
+        tau_str = (
+            f"{self.tau:.4f}"
+            if np.isfinite(self.tau)
+            else ("Inf" if self.tau > 0 else "-Inf")
+        )
+        delta_str = (
+            f"{self.delta:.4f}"
+            if np.isfinite(self.delta)
+            else ("Inf" if self.delta > 0 else "NA" if np.isnan(self.delta) else "-Inf")
+        )
 
         lines.append(f"{'tau':<12} {tau_str:>12} {tau_se:>12}")
         lines.append(f"{'delta':<12} {delta_str:>12} {delta_se:>12}")
@@ -91,7 +102,9 @@ class SameDiffResult:
         return "\n".join(lines)
 
 
-def _ll_samediff(tau: float, delta: float, ss: float, ds: float, sd: float, dd: float) -> float:
+def _ll_samediff(
+    tau: float, delta: float, ss: float, ds: float, sd: float, dd: float
+) -> float:
     """Log-likelihood for Same-Different model.
 
     Parameters
@@ -116,7 +129,9 @@ def _ll_samediff(tau: float, delta: float, ss: float, ds: float, sd: float, dd: 
     # Probabilities
     p_ss = 2 * stats.norm.cdf(tau / sqrt2) - 1  # P(same | same)
     p_ds = 1 - p_ss  # P(diff | same)
-    p_sd = stats.norm.cdf((tau - delta) / sqrt2) - stats.norm.cdf((-tau - delta) / sqrt2)  # P(same | diff)
+    p_sd = stats.norm.cdf((tau - delta) / sqrt2) - stats.norm.cdf(
+        (-tau - delta) / sqrt2
+    )  # P(same | diff)
     p_dd = 1 - p_sd  # P(diff | diff)
 
     # Avoid log(0)
@@ -126,7 +141,7 @@ def _ll_samediff(tau: float, delta: float, ss: float, ds: float, sd: float, dd: 
     # Handle zero probabilities
     probs = np.maximum(probs, 1e-300)
 
-    return np.sum(data * np.log(probs))
+    return float(np.sum(data * np.log(probs)))
 
 
 def _ll_delta_inf(tau: float, ss: float, ds: float) -> float:
@@ -155,7 +170,7 @@ def _ll_delta_inf(tau: float, ss: float, ds: float) -> float:
     p_ss = max(p_ss, 1e-300)
     p_ds = max(p_ds, 1e-300)
 
-    return ss * np.log(p_ss) + ds * np.log(p_ds)
+    return float(ss * np.log(p_ss) + ds * np.log(p_ds))
 
 
 def _ll_ds0(params: np.ndarray, sd: float, dd: float) -> float:
@@ -178,13 +193,15 @@ def _ll_ds0(params: np.ndarray, sd: float, dd: float) -> float:
         return -np.inf
 
     sqrt2 = np.sqrt(2)
-    p_sd = stats.norm.cdf((tau - delta) / sqrt2) - stats.norm.cdf((-tau - delta) / sqrt2)
+    p_sd = stats.norm.cdf((tau - delta) / sqrt2) - stats.norm.cdf(
+        (-tau - delta) / sqrt2
+    )
     p_dd = 1 - p_sd
 
     p_sd = max(p_sd, 1e-300)
     p_dd = max(p_dd, 1e-300)
 
-    return sd * np.log(p_sd) + dd * np.log(p_dd)
+    return float(sd * np.log(p_sd) + dd * np.log(p_dd))
 
 
 def _compute_tau(ss: float, ds: float) -> float:
@@ -202,7 +219,7 @@ def _compute_tau(ss: float, ds: float) -> float:
     """
     frac = (2 * ss + ds) / (2 * (ds + ss))
     tau = np.sqrt(2) * stats.norm.ppf(frac)
-    return tau
+    return float(tau)
 
 
 def _delta_root(delta: float, tau: float, psd: float) -> float:
@@ -223,40 +240,51 @@ def _delta_root(delta: float, tau: float, psd: float) -> float:
         Difference from target (should be 0 at root).
     """
     sqrt2 = np.sqrt(2)
-    p_sd_model = stats.norm.cdf((tau - delta) / sqrt2) - stats.norm.cdf((-tau - delta) / sqrt2)
-    return p_sd_model - psd
+    p_sd_model = stats.norm.cdf((tau - delta) / sqrt2) - stats.norm.cdf(
+        (-tau - delta) / sqrt2
+    )
+    return float(p_sd_model - psd)
 
 
-def _fisher_info_11(tau: float, delta: float, ss: float, ds: float, sd: float, dd: float) -> float:
+def _fisher_info_11(
+    tau: float, delta: float, ss: float, ds: float, sd: float, dd: float
+) -> float:
     """Compute I_11 element of Fisher information matrix."""
     sqrt2 = np.sqrt(2)
 
-    E1 = (dd + sd) ** 3 / (2 * dd * sd)
-    E2 = (stats.norm.pdf((tau - delta) / sqrt2) + stats.norm.pdf((-tau - delta) / sqrt2)) ** 2
-    E3 = 2 * (ds + ss) ** 3 / (ds * ss)
-    E4 = stats.norm.pdf(tau / sqrt2) ** 2
+    term_1 = (dd + sd) ** 3 / (2 * dd * sd)
+    term_2 = (
+        stats.norm.pdf((tau - delta) / sqrt2) + stats.norm.pdf((-tau - delta) / sqrt2)
+    ) ** 2
+    term_3 = 2 * (ds + ss) ** 3 / (ds * ss)
+    term_4 = stats.norm.pdf(tau / sqrt2) ** 2
 
-    return E1 * E2 + E3 * E4
+    return float(term_1 * term_2 + term_3 * term_4)
 
 
 def _fisher_info_12(tau: float, delta: float, sd: float, dd: float) -> float:
     """Compute I_12 = I_21 element of Fisher information matrix."""
     sqrt2 = np.sqrt(2)
 
-    E1 = -(dd + sd) ** 3 / (2 * dd * sd)
-    E2 = stats.norm.pdf((tau - delta) / sqrt2) ** 2 - stats.norm.pdf((-tau - delta) / sqrt2) ** 2
+    term_1 = -((dd + sd) ** 3) / (2 * dd * sd)
+    term_2 = (
+        stats.norm.pdf((tau - delta) / sqrt2) ** 2
+        - stats.norm.pdf((-tau - delta) / sqrt2) ** 2
+    )
 
-    return E1 * E2
+    return float(term_1 * term_2)
 
 
 def _fisher_info_22(tau: float, delta: float, sd: float, dd: float) -> float:
     """Compute I_22 element of Fisher information matrix."""
     sqrt2 = np.sqrt(2)
 
-    E1 = (dd + sd) ** 3 / (2 * dd * sd)
-    E2 = (stats.norm.pdf((tau - delta) / sqrt2) - stats.norm.pdf((-tau - delta) / sqrt2)) ** 2
+    term_1 = (dd + sd) ** 3 / (2 * dd * sd)
+    term_2 = (
+        stats.norm.pdf((tau - delta) / sqrt2) - stats.norm.pdf((-tau - delta) / sqrt2)
+    ) ** 2
 
-    return E1 * E2
+    return float(term_1 * term_2)
 
 
 def samediff(
@@ -306,8 +334,15 @@ def samediff(
         if len(data) != 4:
             raise ValueError("'data' must be a vector of length 4")
         ss, ds, sd, dd = data
-    elif all(x is not None for x in [nsamesame, ndiffsame, nsamediff, ndiffdiff]):
-        ss, ds, sd, dd = float(nsamesame), float(ndiffsame), float(nsamediff), float(ndiffdiff)
+    elif None not in (nsamesame, ndiffsame, nsamediff, ndiffdiff):
+        assert nsamesame is not None and ndiffsame is not None
+        assert nsamediff is not None and ndiffdiff is not None
+        ss, ds, sd, dd = (
+            float(nsamesame),
+            float(ndiffsame),
+            float(nsamediff),
+            float(ndiffdiff),
+        )
         data = np.array([ss, ds, sd, dd])
     else:
         raise ValueError("Either provide all four counts or use 'data' parameter")
@@ -318,7 +353,9 @@ def samediff(
 
     zero_count = sum(1 for x in [ss, ds, sd, dd] if x == 0)
     if zero_count > 2:
-        raise ValueError("Not enough information in data when more than two entries are zero")
+        raise ValueError(
+            "Not enough information in data when more than two entries are zero"
+        )
 
     # Initialize result containers
     vcov_mat = np.full((2, 2), np.nan)
@@ -328,7 +365,9 @@ def samediff(
 
     # Check if simple estimation is possible
     # delta is estimable if P(same|same) > P(same|diff)
-    is_delta = (ss / (ds + ss) > sd / (sd + dd)) if (ds + ss > 0 and sd + dd > 0) else False
+    is_delta = (
+        (ss / (ds + ss) > sd / (sd + dd)) if (ds + ss > 0 and sd + dd > 0) else False
+    )
 
     # Estimation based on case
     if is_delta and all(x > 0 for x in [ss, ds, sd, dd]):
@@ -422,7 +461,7 @@ def samediff(
             ll_p = _ll_delta_inf(tau + eps, ss, ds)
             ll_m = _ll_delta_inf(tau - eps, ss, ds)
             ll_0 = _ll_delta_inf(tau, ss, ds)
-            hess = (ll_p - 2 * ll_0 + ll_m) / (eps ** 2)
+            hess = (ll_p - 2 * ll_0 + ll_m) / (eps**2)
             if tau > eps and np.isfinite(hess) and hess < 0:
                 vcov_mat[0, 0] = -1 / hess
                 se[0] = np.sqrt(vcov_mat[0, 0])
@@ -464,7 +503,7 @@ def samediff(
             ll_p = _ll_delta_inf(tau + eps, ss, ds)
             ll_m = _ll_delta_inf(tau - eps, ss, ds)
             ll_0 = _ll_delta_inf(tau, ss, ds)
-            hess = (ll_p - 2 * ll_0 + ll_m) / (eps ** 2)
+            hess = (ll_p - 2 * ll_0 + ll_m) / (eps**2)
             if tau > eps and np.isfinite(hess) and hess < 0:
                 vcov_mat[0, 0] = -1 / hess
                 se[0] = np.sqrt(vcov_mat[0, 0])
@@ -494,7 +533,7 @@ def samediff(
             ll_p = _ll_samediff(tau + eps, 0.0, ss, ds, sd, dd)
             ll_m = _ll_samediff(tau - eps, 0.0, ss, ds, sd, dd)
             ll_0 = _ll_samediff(tau, 0.0, ss, ds, sd, dd)
-            hess = (ll_p - 2 * ll_0 + ll_m) / (eps ** 2)
+            hess = (ll_p - 2 * ll_0 + ll_m) / (eps**2)
             if tau > eps and np.isfinite(hess) and hess < 0:
                 vcov_mat[0, 0] = -1 / hess
                 se[0] = np.sqrt(vcov_mat[0, 0])

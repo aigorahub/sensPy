@@ -76,7 +76,9 @@ def _normal_power(
             return 1.0 if pc_a < pc_0 else 0.0
 
     if test == "difference":
-        lam = (stats.norm.ppf(1 - alpha) * sigma_0 + sample_size * (pc_0 - pc_a)) / sigma_a
+        lam = (
+            stats.norm.ppf(1 - alpha) * sigma_0 + sample_size * (pc_0 - pc_a)
+        ) / sigma_a
         if continuity:
             lam = lam + 0.5 / sigma_a
         power = stats.norm.sf(lam)
@@ -215,9 +217,7 @@ def discrim_power(
         raise ValueError("'pd_a' must be <= 'pd_0' for similarity tests")
 
     # Validate statistic
-    statistic = _normalize_statistic(
-        statistic, {"exact", "normal", "cont_normal"}
-    )
+    statistic = _normalize_statistic(statistic, {"exact", "normal", "cont_normal"})
 
     # Compute power
     if statistic == "normal":
@@ -345,7 +345,9 @@ def _normal_sample_size(
         Required sample size.
     """
     if target_power <= 0.5 or alpha >= 0.5:
-        raise ValueError("Normal sample size requires target_power > 0.5 and alpha < 0.5")
+        raise ValueError(
+            "Normal sample size requires target_power > 0.5 and alpha < 0.5"
+        )
     pc_0 = pd_to_pc(pd_0, p_guess)[0]
     pc_a = pd_to_pc(pd_a, p_guess)[0]
 
@@ -357,10 +359,9 @@ def _normal_sample_size(
     # Solve quadratic for n
     # Power equation: Phi((z_alpha * sigma_0 + n * (pc_0 - pc_a)) / sigma_a) = 1 - beta
     a = pc_0 - pc_a
-    b = (
-        stats.norm.ppf(1 - alpha) * np.sqrt(pc_0 * (1 - pc_0))
-        - stats.norm.ppf(1 - target_power) * np.sqrt(pc_a * (1 - pc_a))
-    )
+    b = stats.norm.ppf(1 - alpha) * np.sqrt(pc_0 * (1 - pc_0)) - stats.norm.ppf(
+        1 - target_power
+    ) * np.sqrt(pc_a * (1 - pc_a))
     c = 0.5 if continuity else 0.0
 
     # Solve ax^2 + bx + c = 0 for x = sqrt(n)
@@ -409,7 +410,9 @@ def _exact_sample_size(
     pc_0 = float(pd_to_pc(pd_0, p_guess)[0])
     gap = abs(pc_a - pc_0)
     if gap == 0:
-        raise ValueError("Null and alternative probabilities coincide at floating-point precision")
+        raise ValueError(
+            "Null and alternative probabilities coincide at floating-point precision"
+        )
 
     # A test is a Bernoulli statistic. By data processing its KL
     # divergence cannot exceed n times the divergence per trial.
@@ -425,7 +428,9 @@ def _exact_sample_size(
 
     # A test with cutoff at the midpoint of the two probabilities
     # has both error rates bounded by exp(-n * gap**2 / 2).
-    n_upper = int(np.ceil(2 * max(-np.log(alpha), -np.log1p(-target_power)) / gap**2)) + 1
+    n_upper = (
+        int(np.ceil(2 * max(-np.log(alpha), -np.log1p(-target_power)) / gap**2)) + 1
+    )
     if n_upper >= np.iinfo(np.int64).max:
         raise ValueError("Exact sample size exceeds the supported integer range")
 
@@ -451,7 +456,9 @@ def _exact_sample_size(
         qualifying = sizes[powers(sizes) >= target_power]
         if qualifying.size:
             return int(qualifying[0])
-    raise RuntimeError("No exact sample size qualified within the certified search range")
+    raise RuntimeError(
+        "No exact sample size qualified within the certified search range"
+    )
 
 
 def discrim_sample_size(

@@ -24,7 +24,7 @@ print(f"d-prime: {result.d_prime:.3f}")
 print(f"p-value: {result.p_value:.4f}")
 
 # Calculate power
-power = sp.discrim_power(d_prime=1.0, n=100, method="triangle")
+power = sp.dprime_power(d_prime_a=1.0, sample_size=100, method="triangle")
 print(f"Power: {power:.1%}")
 
 # Interactive ROC curve

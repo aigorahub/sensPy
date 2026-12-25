@@ -27,8 +27,9 @@ def samediff_power(
     n: int = 1000,
     tau: float = 1.0,
     delta: float = 1.0,
-    Ns: int = 10,
-    Nd: int = 10,
+    # Preserve the public keyword names used for same and different sample counts.
+    Ns: int = 10,  # noqa: N803
+    Nd: int = 10,  # noqa: N803
     alpha: float = 0.05,
     random_state: int | np.random.Generator | None = None,
 ) -> float:
@@ -142,7 +143,9 @@ def samediff_power(
                 return -np.sum(counts * np.log(probs))
 
             try:
-                res = optimize.minimize_scalar(nll_delta_zero, bounds=(1e-6, 20), method="bounded")
+                res = optimize.minimize_scalar(
+                    nll_delta_zero, bounds=(1e-6, 20), method="bounded"
+                )
                 ll_null = -res.fun
             except (ValueError, RuntimeError):
                 continue
@@ -276,16 +279,22 @@ def twoac_power(
 
     n = int(size)
 
-    outcomes = np.concatenate([
-        np.column_stack((np.full(j + 1, n - j), np.arange(j + 1), np.arange(j, -1, -1)))
-        for j in range(n + 1)
-    ])
+    outcomes = np.concatenate(
+        [
+            np.column_stack(
+                (np.full(j + 1, n - j), np.arange(j + 1), np.arange(j, -1, -1))
+            )
+            for j in range(n + 1)
+        ]
+    )
     pvec = np.exp(_log_prob_2ac(tau, d_prime))
     pvec_null = np.exp(_log_prob_2ac(tau, d_prime_0))
     log_coeff = gammaln(n + 1) - np.sum(gammaln(outcomes + 1), axis=1)
 
     def mass(probability: NDArray[np.float64]) -> NDArray[np.float64]:
-        return np.asarray(np.exp(log_coeff + np.sum(xlogy(outcomes, probability), axis=1)))
+        return np.asarray(
+            np.exp(log_coeff + np.sum(xlogy(outcomes, probability), axis=1))
+        )
 
     alternative_mass = mass(pvec)
     null_mass = mass(pvec_null)
@@ -294,21 +303,30 @@ def twoac_power(
     keep = np.ones(len(outcomes), dtype=bool)
     if discarded > 0:
         cutoff = sorted_mass[discarded - 1]
-        keep = (alternative_mass >= cutoff if sorted_mass[discarded] == cutoff
-                else alternative_mass > cutoff)
+        keep = (
+            alternative_mass >= cutoff
+            if sorted_mass[discarded] == cutoff
+            else alternative_mass > cutoff
+        )
     active = keep | (null_mass > 0)
     evaluated = outcomes[active]
     if d_prime_0 == 0:
         left = evaluated[:, 0]
         right = evaluated[:, 2]
         outside = left + right
-        fraction_left = np.divide(2 * left, outside, out=np.ones(len(left)), where=outside > 0)
-        fraction_right = np.divide(2 * right, outside, out=np.ones(len(right)), where=outside > 0)
+        fraction_left = np.divide(
+            2 * left, outside, out=np.ones(len(left)), where=outside > 0
+        )
+        fraction_right = np.divide(
+            2 * right, outside, out=np.ones(len(right)), where=outside > 0
+        )
         gain = xlogy(left, fraction_left) + xlogy(right, fraction_right)
         lroot = np.sign(right - left) * np.sqrt(2 * np.maximum(0, gain))
         pvals = normal_pvalue(lroot, alternative)
     else:
-        pvals = np.array([_lr_test_2ac(y, d_prime_0, alternative)[0] for y in evaluated])
+        pvals = np.array(
+            [_lr_test_2ac(y, d_prime_0, alternative)[0] for y in evaluated]
+        )
     reject = np.zeros(len(outcomes), dtype=bool)
     reject[active] = pvals <= alpha
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from numbers import Integral
-from typing import Literal
+from typing import Literal, cast
 from warnings import warn
 
 import numpy as np
@@ -210,9 +210,7 @@ def _par2prob_dod_internal(tau: NDArray, d_prime: float) -> NDArray:
 
     # Cumulative probabilities
     gamma_same = 2 * norm.cdf(tau / sqrt2) - 1
-    gamma_diff = norm.cdf((tau - d_prime) / sqrt2) - norm.cdf(
-        (-tau - d_prime) / sqrt2
-    )
+    gamma_diff = norm.cdf((tau - d_prime) / sqrt2) - norm.cdf((-tau - d_prime) / sqrt2)
 
     # Non-cumulative probabilities
     p_same = np.concatenate([gamma_same, [1.0]]) - np.concatenate([[0.0], gamma_same])
@@ -270,10 +268,7 @@ def _dod_null_tau_internal(same: NDArray, diff: NDArray) -> NDArray:
     total = np.sum(all_data)
 
     tau = np.array(
-        [
-            -np.sqrt(2) * norm.ppf(cum_data[lev] / (2 * total))
-            for lev in range(nlev - 1)
-        ]
+        [-np.sqrt(2) * norm.ppf(cum_data[lev] / (2 * total)) for lev in range(nlev - 1)]
     )
     return tau[::-1]  # Reverse back
 
@@ -286,7 +281,11 @@ def _init_tau(ncat: int = 4) -> NDArray:
 
 
 def _validate_dod_data(
-    same: ArrayLike, diff: ArrayLike, integer_tol: float = 1e-8, *, drop_empty: bool = True
+    same: ArrayLike,
+    diff: ArrayLike,
+    integer_tol: float = 1e-8,
+    *,
+    drop_empty: bool = True,
 ) -> tuple[NDArray, NDArray]:
     """Validate and clean DOD data.
 
@@ -434,7 +433,7 @@ def optimal_tau(
             return np.inf
 
     def lr_max_obj(tpar):
-        """Objective for maximum LR statistic (negative)."""
+        """Objective for maximum lr statistic (negative)."""
         tau = tpar2tau(tpar)
         if np.any(tau <= 0):
             return np.inf
@@ -470,8 +469,11 @@ def optimal_tau(
     }
     unidentified_se = method == "se_min" and d_prime == 0
     if unidentified_se and do_warn:
-        warn("Standard error at d_prime=0 is undefined; using equal-probability thresholds",
-             stacklevel=2)
+        warn(
+            "Standard error at d_prime=0 is undefined; "
+            "using equal-probability thresholds",
+            stacklevel=2,
+        )
     objfun = equi_prob_obj if unidentified_se else obj_funcs[method]
 
     # Get starting values
@@ -539,7 +541,7 @@ def _numerical_gradient(func, x, eps: float = 1e-6) -> NDArray:
         x_plus[i] += eps
         x_minus[i] -= eps
         grad[i] = (func(x_plus) - func(x_minus)) / (2 * eps)
-    return grad
+    return np.asarray(grad, dtype=float)
 
 
 def _numerical_hessian(func, x, eps: float = 1e-5) -> NDArray:
@@ -547,8 +549,6 @@ def _numerical_hessian(func, x, eps: float = 1e-5) -> NDArray:
     x = np.asarray(x, dtype=float)
     n = len(x)
     hess = np.zeros((n, n))
-
-    f0 = func(x)
 
     for i in range(n):
         for j in range(i, n):
@@ -609,7 +609,9 @@ def dod_fit(
 
     # Validate data
     if control.test_args:
-        same, diff = _validate_dod_data(same, diff, control.integer_tol, drop_empty=tau is None)
+        same, diff = _validate_dod_data(
+            same, diff, control.integer_tol, drop_empty=tau is None
+        )
     else:
         same = np.asarray(same, dtype=float)
         diff = np.asarray(diff, dtype=float)
@@ -633,7 +635,6 @@ def dod_fit(
         if d_prime is None and tau is None:
             # Estimate both tau and d_prime
             start = np.concatenate([np.cumsum(_init_tau(nlev)), [1.0]])
-            par_names = [f"tau{i+1}" for i in range(nlev - 1)] + ["d_prime"]
             npar = len(start)
 
             def objfun(par):
@@ -644,7 +645,6 @@ def dod_fit(
         elif tau is None and d_prime is not None:
             # Estimate tau only
             start = np.cumsum(_init_tau(nlev))
-            par_names = [f"tau{i+1}" for i in range(nlev - 1)]
 
             def objfun(par):
                 return _dod_nll_internal(par, d_prime, same, diff)
@@ -654,7 +654,6 @@ def dod_fit(
         else:  # tau is not None and d_prime is None
             # Estimate d_prime only
             start = np.array([1.0])
-            par_names = ["d_prime"]
 
             def objfun(par):
                 return _dod_nll_internal(tau, par[0], same, diff)
@@ -663,10 +662,10 @@ def dod_fit(
 
         threshold_count = 0 if case == "d_prime" else nlev - 1
         increments = start.copy()
-        increments[:threshold_count] = np.diff(start[:threshold_count], prepend=0.)
+        increments[:threshold_count] = np.diff(start[:threshold_count], prepend=0.0)
 
         def decode(parameters: NDArray) -> NDArray:
-            result = parameters.copy()
+            result = np.array(parameters, dtype=float, copy=True)
             result[:threshold_count] = np.cumsum(parameters[:threshold_count])
             return result
 
@@ -674,9 +673,8 @@ def dod_fit(
             lambda par: objfun(decode(par)),
             increments,
             method="L-BFGS-B",
-            bounds=[(1e-8, None)] * threshold_count + [(0., None)] * (
-                len(start) - threshold_count
-            ),
+            bounds=[(1e-8, None)] * threshold_count
+            + [(0.0, None)] * (len(start) - threshold_count),
             options={"ftol": 1e-13, **control.opt_options},
         )
 
@@ -688,11 +686,16 @@ def dod_fit(
                 gradient = _numerical_gradient(objfun, par)
                 if control.do_warn:
                     if not np.all(np.isfinite(gradient)):
-                        warn("Cannot assess convergence: non-finite gradient", stacklevel=2)
+                        warn(
+                            "Cannot assess convergence: non-finite gradient",
+                            stacklevel=2,
+                        )
                     elif np.max(np.abs(gradient)) > control.grad_tol:
                         warn(
-                            f"Estimation failed with max(gradient) = {np.max(np.abs(gradient)):.2g} "
-                            f"(grad_tol = {control.grad_tol:.2g})", stacklevel=2
+                            f"Estimation failed with max(gradient) = "
+                            f"{np.max(np.abs(gradient)):.2g} "
+                            f"(grad_tol = {control.grad_tol:.2g})",
+                            stacklevel=2,
                         )
 
             if control.get_vcov:
@@ -704,16 +707,21 @@ def dod_fit(
                     vcov = np.linalg.inv(hessian)
                 except np.linalg.LinAlgError:
                     if control.do_warn:
-                        warn("Model is ill-defined and covariance is unavailable", stacklevel=2)
+                        warn(
+                            "Model is ill-defined and covariance is unavailable",
+                            stacklevel=2,
+                        )
 
         # Extract parameters based on case
         if case == "both":
             est_tau = par[: npar - 1]
             est_d_prime = par[npar - 1]
         elif case == "tau":
+            assert d_prime is not None
             est_tau = par
             est_d_prime = d_prime
         else:  # case == "d_prime"
+            assert tau is not None
             est_tau = tau
             est_d_prime = par[0]
 
@@ -760,7 +768,10 @@ def _profile_ci_dod(
 
     if not np.isfinite(mle):
         if do_warn:
-            warn("Cannot compute DOD profile interval for a non-finite estimate", stacklevel=2)
+            warn(
+                "Cannot compute DOD profile interval for a non-finite estimate",
+                stacklevel=2,
+            )
         return (np.nan, np.inf if mle == np.inf else np.nan)
 
     def lroot_fun(d_prime_val, target):
@@ -776,7 +787,10 @@ def _profile_ci_dod(
         lower = 0.0
     else:
         # Check if 0 is in CI
-        lr0 = 2 * (log_lik_max + _dod_nll_internal(_dod_null_tau_internal(same, diff), 0.0, same, diff))
+        lr0 = 2 * (
+            log_lik_max
+            + _dod_nll_internal(_dod_null_tau_internal(same, diff), 0.0, same, diff)
+        )
         if lr0 < lim**2:
             lower = 0.0
         else:
@@ -786,7 +800,10 @@ def _profile_ci_dod(
                 lower = result
             except ValueError:
                 if do_warn:
-                    warn("Cannot bracket lower DOD profile confidence bound", stacklevel=2)
+                    warn(
+                        "Cannot bracket lower DOD profile confidence bound",
+                        stacklevel=2,
+                    )
                 lower = np.nan
 
     # Find upper bound
@@ -814,9 +831,7 @@ def _profile_ci_dod(
     return (lower, upper)
 
 
-def _wald_ci_dod(
-    fit: DODFitResult, level: float = 0.95
-) -> tuple[float, float]:
+def _wald_ci_dod(fit: DODFitResult, level: float = 0.95) -> tuple[float, float]:
     """Compute Wald confidence interval for d-prime."""
     alpha = 1 - level
     z = norm.ppf(1 - alpha / 2)
@@ -929,7 +944,6 @@ def dod(
     same_arr = fit.data[0, :]
     diff_arr = fit.data[1, :]
     nlev = len(same_arr)
-    npar = len(fit.coefficients)
 
     # Compute standard errors
     se_d_prime = np.nan
@@ -948,7 +962,9 @@ def dod(
         conf_int = _wald_ci_dod(fit, conf_level)
         conf_method = "Wald"
     else:
-        conf_int = _profile_ci_dod(same_arr, diff_arr, fit, conf_level, do_warn=control.do_warn)
+        conf_int = _profile_ci_dod(
+            same_arr, diff_arr, fit, conf_level, do_warn=control.do_warn
+        )
         conf_method = "profile likelihood"
 
     # Compute test statistic and p-value
@@ -972,17 +988,19 @@ def dod(
             alt_mwu = "less"
 
         try:
-            # Test if diff-pair ratings are stochastically greater than same-pair ratings
-            mwu_result = mannwhitneyu(diff_pair_ratings, same_pair_ratings, alternative=alt_mwu)
-            stat_value = mwu_result.statistic
-            p_value = mwu_result.pvalue
+            # Compare the distributions of diff-pair and same-pair ratings.
+            mwu_result = mannwhitneyu(
+                diff_pair_ratings, same_pair_ratings, alternative=alt_mwu
+            )
+            stat_value = float(mwu_result.statistic)
+            p_value = float(mwu_result.pvalue)
         except ValueError:
             pass
 
     elif statistic == "Wald":
         if np.isfinite(se_d_prime):
             stat_value = (fit.d_prime - d_prime0) / se_d_prime
-            p_value = normal_pvalue(stat_value, alternative)
+            p_value = float(normal_pvalue(stat_value, alternative).item())
 
     elif statistic in ["likelihood", "Pearson"]:
         # Fit model under null hypothesis
@@ -1002,12 +1020,12 @@ def dod(
                 )
 
         if statistic == "likelihood":
-            LR = 2 * (fit.log_lik - log_lik0)
-            if LR < 0 and abs(LR) < 1e-4:
-                LR = 0
-            if LR >= 0:
-                stat_value = np.sign(fit.d_prime - d_prime0) * np.sqrt(LR)
-                p_value = normal_pvalue(stat_value, alternative)
+            lr = 2 * (fit.log_lik - log_lik0)
+            if lr < 0 and abs(lr) < 1e-4:
+                lr = 0
+            if lr >= 0:
+                stat_value = np.sign(fit.d_prime - d_prime0) * np.sqrt(lr)
+                p_value = float(normal_pvalue(stat_value, alternative).item())
 
         else:  # Pearson
             # Expected frequencies under alternative
@@ -1025,7 +1043,7 @@ def dod(
                 divergence = np.sum(difference[nonzero] ** 2 / freq0[nonzero])
             direction = np.sign(fit.d_prime - d_prime0)
             stat_value = 0.0 if direction == 0 else direction * np.sqrt(divergence)
-            p_value = normal_pvalue(stat_value, alternative)
+            p_value = float(normal_pvalue(stat_value, alternative).item())
 
     return DODResult(
         d_prime=fit.d_prime,
@@ -1114,17 +1132,11 @@ def dod_sim(
                 f"'tau' is ignored when method_tau != 'user_defined' "
                 f"(method_tau was '{method_tau}')"
             )
-        # Map method names
-        method_map = {
-            "equi_prob": "equi_prob",
-            "LR_max": "LR_max",
-            "se_min": "se_min",
-        }
         tau_result = optimal_tau(
             d_prime=d_prime,
             d_prime0=d_prime0,
             ncat=ncat,
-            method=method_map[method_tau],
+            method=method_tau,
             do_warn=False,
         )
         tau = tau_result["tau"]
@@ -1135,9 +1147,9 @@ def dod_sim(
 
     # Handle sample size
     if isinstance(sample_size, Integral):
-        size_same = size_diff = sample_size
+        size_same = size_diff = int(sample_size)
     else:
-        size_same, size_diff = sample_size
+        size_same, size_diff = cast(tuple[int, int], sample_size)
 
     # Get probabilities and simulate data
     prob = par2prob_dod(tau, d_prime)
@@ -1181,7 +1193,8 @@ class DODPowerResult:
     power: float
     se_power: float
     n_used: int
-    d_primeA: float
+    # Preserve the public field name for the alternative d-prime.
+    d_primeA: float  # noqa: N815
     d_prime0: float
     sample_size: tuple[int, int]
     nsim: int
@@ -1192,7 +1205,7 @@ class DODPowerResult:
 
 
 def dod_power(
-    d_primeA: float,
+    d_primeA: float,  # noqa: N803
     d_prime0: float = 0.0,
     ncat: int = 4,
     sample_size: int | tuple[int, int] = 100,
@@ -1272,9 +1285,13 @@ def dod_power(
     ... )
     """
     # Validate inputs
-    if not (isinstance(d_primeA, (int, float)) and d_primeA >= 0 and np.isfinite(d_primeA)):
+    if not (
+        isinstance(d_primeA, (int, float)) and d_primeA >= 0 and np.isfinite(d_primeA)
+    ):
         raise ValueError("d_primeA must be a finite non-negative number")
-    if not (isinstance(d_prime0, (int, float)) and d_prime0 >= 0 and np.isfinite(d_prime0)):
+    if not (
+        isinstance(d_prime0, (int, float)) and d_prime0 >= 0 and np.isfinite(d_prime0)
+    ):
         raise ValueError("d_prime0 must be a finite non-negative number")
     if not isinstance(nsim, (Integral, float)) or nsim <= 0:
         raise ValueError("nsim must be a positive number")
@@ -1285,9 +1302,10 @@ def dod_power(
 
     # Handle sample size
     if isinstance(sample_size, Integral):
-        size = (sample_size, sample_size)
+        size = (int(sample_size), int(sample_size))
     else:
-        size = (int(round(sample_size[0])), int(round(sample_size[1])))
+        pair = cast(tuple[int, int], sample_size)
+        size = (int(round(pair[0])), int(round(pair[1])))
 
     # Map alternative names
     alt = alternative
@@ -1312,16 +1330,11 @@ def dod_power(
 
     # Get tau values
     if method_tau != "user_defined":
-        method_map = {
-            "equi_prob": "equi_prob",
-            "LR_max": "LR_max",
-            "se_min": "se_min",
-        }
         tau_result = optimal_tau(
             d_prime=d_primeA,
             d_prime0=d_prime0,
             ncat=ncat,
-            method=method_map[method_tau],
+            method=method_tau,
             do_warn=False,
         )
         tau_arr = tau_result["tau"]
@@ -1371,8 +1384,10 @@ def dod_power(
                 alt_mwu = "less"
 
             try:
-                # Test if diff-pair ratings are stochastically greater than same-pair ratings
-                mwu_result = mannwhitneyu(diff_pair_ratings, same_pair_ratings, alternative=alt_mwu)
+                # Compare the distributions of diff-pair and same-pair ratings.
+                mwu_result = mannwhitneyu(
+                    diff_pair_ratings, same_pair_ratings, alternative=alt_mwu
+                )
                 pvals[i] = mwu_result.pvalue
             except ValueError:
                 pass
@@ -1385,10 +1400,7 @@ def dod_power(
                     std_err = np.sqrt(fit.vcov[-1, -1])
                     if np.isfinite(std_err) and std_err > 0:
                         stat_value = (fit.d_prime - d_prime0) / std_err
-                        p_val = normal_pvalue(stat_value, alt)
-                        if hasattr(p_val, 'item'):
-                            p_val = p_val.item()
-                        pvals[i] = p_val
+                        pvals[i] = normal_pvalue(stat_value, alt).item()
             except (ValueError, RuntimeError, np.linalg.LinAlgError):
                 # Optimization or numerical errors - skip this simulation
                 pass
@@ -1396,18 +1408,15 @@ def dod_power(
         else:  # likelihood or Pearson
             try:
                 result = dod(
-                    same_sim, diff_sim,
+                    same_sim,
+                    diff_sim,
                     d_prime0=d_prime0,
                     alternative=alt,
                     statistic=statistic,
                     control=ctrl,
                 )
                 if result.convergence == 0:
-                    # p_value may be array, extract scalar
-                    p_val = result.p_value
-                    if hasattr(p_val, 'item'):
-                        p_val = p_val.item()
-                    pvals[i] = p_val
+                    pvals[i] = result.p_value
             except (ValueError, RuntimeError, np.linalg.LinAlgError):
                 # Optimization or numerical errors - skip this simulation
                 pass

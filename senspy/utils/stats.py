@@ -65,12 +65,12 @@ def delimit(
     if upper is not None:
         result = np.minimum(result, upper)
 
-    return result
+    return np.asarray(result, dtype=np.float64)
 
 
 def normal_pvalue(
     statistic: ArrayLike,
-    alternative: Literal["two.sided", "greater", "less"] = "two.sided",
+    alternative: str = "two.sided",
 ) -> NDArray[np.floating]:
     """Compute p-value for a standard normal test statistic.
 
@@ -114,7 +114,7 @@ def normal_pvalue(
             "Must be 'two.sided', 'greater', or 'less'."
         )
 
-    return p_value
+    return np.asarray(p_value, dtype=np.float64)
 
 
 def find_critical(
@@ -122,7 +122,7 @@ def find_critical(
     alpha: float = 0.05,
     p0: float = 0.5,
     pd0: float = 0.0,
-    test: Literal["difference", "similarity"] = "difference",
+    test: str = "difference",
 ) -> int:
     """Find the critical value for a one-tailed binomial test.
 
@@ -234,13 +234,13 @@ def test_critical(
         # xcr is critical if P(X >= xcr) <= alpha and P(X >= xcr-1) > alpha
         p_at_xcr = stats.binom.sf(xcr - 1, sample_size, p_correct)
         p_at_xcr_minus_1 = stats.binom.sf(xcr - 2, sample_size, p_correct)
-        return p_at_xcr <= alpha < p_at_xcr_minus_1
+        return bool(p_at_xcr <= alpha < p_at_xcr_minus_1)
 
     elif test in ("similarity", "less"):
         # xcr is critical if P(X <= xcr) <= alpha and P(X <= xcr+1) > alpha
         p_at_xcr = stats.binom.cdf(xcr, sample_size, p_correct)
         p_at_xcr_plus_1 = stats.binom.cdf(xcr + 1, sample_size, p_correct)
-        return p_at_xcr <= alpha < p_at_xcr_plus_1
+        return bool(p_at_xcr <= alpha < p_at_xcr_plus_1)
 
     else:
         raise ValueError(f"Unknown test: {test!r}")

@@ -26,10 +26,10 @@ result = discrim(correct=80, total=100, method="triangle")
 ### Power Analysis
 
 ```python
-from senspy import discrim_power, discrim_sample_size
+from senspy import dprime_power, dprime_sample_size
 
-power = discrim_power(d_prime=1.0, n=100, method="triangle")
-n = discrim_sample_size(d_prime=1.0, method="triangle", power=0.8)
+power = dprime_power(d_prime_a=1.0, sample_size=100, method="triangle")
+n = dprime_sample_size(d_prime_a=1.0, method="triangle", target_power=0.8)
 ```
 
 ### Plotting
@@ -46,4 +46,4 @@ fig = plot_psychometric(method="triangle")
 - All d-prime values are on the standard normal scale
 - Proportions are in [0, 1], not percentages
 - Angles (where applicable) are in radians
-- P-values are two-tailed unless otherwise specified
+- `discrim()` reports a one-sided p-value. The default difference test uses the upper tail.

@@ -5,14 +5,13 @@ protocol enumerations and type aliases for numerical computations.
 """
 
 from enum import Enum
-from typing import Union
 
 import numpy as np
 from numpy.typing import NDArray
 
 # Type aliases
 FloatArray = NDArray[np.floating]
-FloatOrArray = Union[float, FloatArray]
+FloatOrArray = float | FloatArray
 
 
 class Protocol(str, Enum):
