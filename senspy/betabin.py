@@ -58,6 +58,7 @@ class BetaBinomialResult:
     message: str
     n_iter: int
     _p_guess: float = field(repr=False)
+    double: bool = False
 
     @property
     def mu(self) -> float:
@@ -170,10 +171,10 @@ class BetaBinomialSummary:
         if not np.isnan(mu):
             if result.corrected:
                 # mu is on pd scale
-                obj = rescale(pd=mu, method=result.method)
+                obj = rescale(pd=mu, method=result.method, double=result.double)
             else:
                 # mu is on pc scale
-                obj = rescale(pc=mu, method=result.method)
+                obj = rescale(pc=mu, method=result.method, double=result.double)
 
             estimates["pc"] = obj.pc
             estimates["pd"] = obj.pd
@@ -182,9 +183,9 @@ class BetaBinomialSummary:
             # Transform SE using delta method (via rescale)
             if se_dict is not None and se_dict["mu"] is not None:
                 if result.corrected:
-                    obj_se = rescale(pd=mu, se=se_dict["mu"], method=result.method)
+                    obj_se = rescale(pd=mu, se=se_dict["mu"], method=result.method, double=result.double)
                 else:
-                    obj_se = rescale(pc=mu, se=se_dict["mu"], method=result.method)
+                    obj_se = rescale(pc=mu, se=se_dict["mu"], method=result.method, double=result.double)
 
                 std_errors["pc"] = obj_se.se_pc
                 std_errors["pd"] = obj_se.se_pd
@@ -193,11 +194,11 @@ class BetaBinomialSummary:
             # Transform CI limits
             if ci_lower["mu"] is not None and ci_upper["mu"] is not None:
                 if result.corrected:
-                    obj_lower = rescale(pd=mu_lower, method=result.method)
-                    obj_upper = rescale(pd=mu_upper, method=result.method)
+                    obj_lower = rescale(pd=mu_lower, method=result.method, double=result.double)
+                    obj_upper = rescale(pd=mu_upper, method=result.method, double=result.double)
                 else:
-                    obj_lower = rescale(pc=mu_lower, method=result.method)
-                    obj_upper = rescale(pc=mu_upper, method=result.method)
+                    obj_lower = rescale(pc=mu_lower, method=result.method, double=result.double)
+                    obj_upper = rescale(pc=mu_upper, method=result.method, double=result.double)
 
                 ci_lower["pc"] = obj_lower.pc
                 ci_lower["pd"] = obj_lower.pd
@@ -376,6 +377,8 @@ def betabin(
     start: tuple[float, float] = (0.5, 0.5),
     vcov: bool = True,
     grad_tol: float = 1e-4,
+    *,
+    double: bool = False,
 ) -> BetaBinomialResult:
     """Fit beta-binomial model to over-dispersed discrimination data.
 
@@ -398,6 +401,9 @@ def betabin(
         Whether to compute the variance-covariance matrix.
     grad_tol : float, default 1e-4
         Gradient tolerance for convergence warning.
+
+    double : bool, default False
+        Use the chance probability from the double protocol.
 
     Returns
     -------
@@ -438,7 +444,7 @@ def betabin(
     # Get protocol info
     protocol = parse_protocol(method)
     method_str = protocol.value
-    link = get_link(method_str)
+    link = get_link(method_str, double=double)
     p_guess = link.p_guess
 
     # Set up bounds (log-space arithmetic allows small gamma values)
@@ -523,6 +529,7 @@ def betabin(
         message=result.message,
         n_iter=result.nit,
         _p_guess=p_guess,
+        double=double,
     )
 
 

@@ -6,7 +6,6 @@ result objects with methods for inference.
 """
 
 from dataclasses import dataclass, field
-from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -79,6 +78,7 @@ class DiscrimResult:
     _ci_d_prime: NDArray[np.floating] | None = field(default=None, repr=False)
     _ci_pc: NDArray[np.floating] | None = field(default=None, repr=False)
     _ci_pd: NDArray[np.floating] | None = field(default=None, repr=False)
+    double: bool = False
 
     @property
     def coefficients(self) -> dict[str, dict[str, float]]:
@@ -154,7 +154,7 @@ class DiscrimResult:
             if use_precomputed and self._ci_pc is not None:
                 return self._ci_pc.copy()
             estimate, se = self.pc, self.se_pc
-            lower_bound = self.method.p_guess
+            lower_bound = self.method.p_guess**2 if self.double else self.method.p_guess
         elif parameter == "pd":
             if use_precomputed and self._ci_pd is not None:
                 return self._ci_pd.copy()

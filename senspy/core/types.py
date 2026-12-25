@@ -8,8 +8,7 @@ from enum import Enum
 from typing import Union
 
 import numpy as np
-from numpy.typing import ArrayLike, NDArray
-
+from numpy.typing import NDArray
 
 # Type aliases
 FloatArray = NDArray[np.floating]
@@ -39,7 +38,7 @@ class Protocol(str, Enum):
     TWOFIVE : str
         Two-out-of-five test. Guessing probability = 1/10.
     TWOFIVEF : str
-        Two-out-of-five test (specified). Guessing probability = 2/5.
+        Two-out-of-five test with forgiveness. Guessing probability = 2/5.
 
     Examples
     --------

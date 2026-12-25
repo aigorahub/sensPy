@@ -9,13 +9,12 @@ used in sensory discrimination:
 These functions correspond to utilities in sensR's utils.R file.
 """
 
-from typing import Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from senspy.core.types import Protocol, parse_protocol
 from senspy.core.base import RescaleResult
+from senspy.core.types import Protocol, parse_protocol
 
 
 def pc_to_pd(
@@ -109,6 +108,8 @@ def rescale(
     d_prime: ArrayLike | None = None,
     se: ArrayLike | None = None,
     method: str | Protocol = "triangle",
+    *,
+    double: bool = False,
 ) -> RescaleResult:
     """Convert between pc, pd, and d-prime scales.
 
@@ -130,6 +131,9 @@ def rescale(
     method : str or Protocol, default "triangle"
         Discrimination protocol. Determines the psychometric function
         used for conversion.
+
+    double : bool, default False
+        Use the link for two independent presentations of the method.
 
     Returns
     -------
@@ -164,7 +168,7 @@ def rescale(
     0.058...
     """
     # Import here to avoid circular imports
-    from senspy.links import psy_fun, psy_inv, psy_deriv
+    from senspy.links import get_link, psy_deriv, psy_fun, psy_inv
 
     # Validate inputs: exactly one of pc, pd, d_prime must be provided
     provided = sum(x is not None for x in [pc, pd, d_prime])
@@ -175,7 +179,7 @@ def rescale(
         )
 
     protocol = parse_protocol(method)
-    p_guess = protocol.p_guess
+    p_guess = get_link(protocol, double=double).p_guess
 
     # Convert to arrays
     if pc is not None:
@@ -205,7 +209,7 @@ def rescale(
         # Restrict pc to be >= p_guess
         pc_adj = np.maximum(pc, p_guess)
         pd_out = pc_to_pd(pc_adj, p_guess)
-        d_prime_out = psy_inv(pc_adj, method=protocol)
+        d_prime_out = psy_inv(pc_adj, method=protocol, double=double)
         pc_out = pc_adj
 
         if se is not None:
@@ -214,31 +218,31 @@ def rescale(
             se_pc_out[pc < p_guess] = np.nan
             se_pd_out = se_pc_out / (1 - p_guess)
             # SE of d_prime via delta method: se_d = se_pc / |d(pc)/d(d')|
-            deriv = psy_deriv(d_prime_out, method=protocol)
+            deriv = psy_deriv(d_prime_out, method=protocol, double=double)
             se_d_prime_out = se_pc_out / deriv
 
     elif pd is not None:
         # pd -> pc, d_prime
         pc_out = pd_to_pc(pd, p_guess)
-        d_prime_out = psy_inv(pc_out, method=protocol)
+        d_prime_out = psy_inv(pc_out, method=protocol, double=double)
         pd_out = pd
 
         if se is not None:
             se_pd_out = se.copy()
             se_pc_out = se_pd_out * (1 - p_guess)
-            deriv = psy_deriv(d_prime_out, method=protocol)
+            deriv = psy_deriv(d_prime_out, method=protocol, double=double)
             se_d_prime_out = se_pc_out / deriv
 
     else:  # d_prime is not None
         # d_prime -> pc, pd
         d_prime = np.maximum(d_prime, 0.0)  # d_prime cannot be negative
-        pc_out = psy_fun(d_prime, method=protocol)
+        pc_out = psy_fun(d_prime, method=protocol, double=double)
         pd_out = pc_to_pd(pc_out, p_guess)
         d_prime_out = d_prime
 
         if se is not None:
             se_d_prime_out = se.copy()
-            deriv = psy_deriv(d_prime_out, method=protocol)
+            deriv = psy_deriv(d_prime_out, method=protocol, double=double)
             se_pc_out = se_d_prime_out * deriv
             se_pd_out = se_pc_out / (1 - p_guess)
 

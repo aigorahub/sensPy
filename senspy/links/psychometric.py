@@ -1,640 +1,281 @@
-"""Psychometric link functions for sensory discrimination.
+"""Thurstonian links between d-prime and the probability of a correct response."""
 
-This module implements the psychometric functions (link functions) for
-various sensory discrimination protocols. Each function maps d-prime
-(sensitivity) to proportion correct.
-
-These correspond to the link functions in sensR's links.R file.
-
-The main user-facing functions are:
-- psy_fun: d-prime -> proportion correct
-- psy_inv: proportion correct -> d-prime
-- psy_deriv: derivative of psy_fun
-
-Protocol-specific link objects are also available:
-- duotrio_link, triangle_link, twoafc_link, threeafc_link
-- tetrad_link, hexad_link, twofive_link, twofivef_link
-"""
-
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
+from math import exp, pi, sqrt
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from scipy import stats, integrate, optimize
+from scipy import integrate, optimize, special
 
 from senspy.core.types import Protocol, parse_protocol
 
-# Maximum d-prime value for numerical root-finding in inverse functions
-_MAX_DPRIME_SEARCH = 20.0
+FloatArray = NDArray[np.float64]
+ArrayFunction = Callable[[ArrayLike], FloatArray]
+ScalarFunction = Callable[[float], float]
 
 
 @dataclass
 class Link:
-    """A psychometric link function for a discrimination protocol.
-
-    Attributes
-    ----------
-    name : str
-        Name of the protocol.
-    p_guess : float
-        Guessing probability (chance level).
-    linkinv : callable
-        Function mapping d-prime to proportion correct.
-    linkfun : callable
-        Function mapping proportion correct to d-prime.
-    mu_eta : callable
-        Derivative of linkinv (d(pc)/d(d')).
-    """
+    """Probability, inverse, and derivative for one discrimination protocol."""
 
     name: str
     p_guess: float
-    linkinv: Callable[[NDArray], NDArray]
-    linkfun: Callable[[NDArray], NDArray]
-    mu_eta: Callable[[NDArray], NDArray]
+    linkinv: ArrayFunction
+    linkfun: ArrayFunction
+    mu_eta: ArrayFunction
 
 
-# =============================================================================
-# Two-AFC Link (simplest case)
-# =============================================================================
-
-def _twoafc_linkinv(d_prime: NDArray) -> NDArray:
-    """Two-AFC: d-prime to proportion correct."""
-    return stats.norm.cdf(d_prime / np.sqrt(2))
+def _array(values: ArrayLike) -> FloatArray:
+    return np.asarray(np.atleast_1d(values), dtype=np.float64)
 
 
-def _twoafc_linkfun(pc: NDArray) -> NDArray:
-    """Two-AFC: proportion correct to d-prime."""
-    # Restrict pc to valid range
-    pc = np.clip(pc, 0.5 + 1e-10, 1 - 1e-10)
-    return np.sqrt(2) * stats.norm.ppf(pc)
+def _normal_pdf(x: float) -> float:
+    return exp(-x * x / 2) / sqrt(2 * pi)
 
 
-def _twoafc_mu_eta(d_prime: NDArray) -> NDArray:
-    """Two-AFC: derivative of linkinv."""
-    return stats.norm.pdf(d_prime / np.sqrt(2)) / np.sqrt(2)
+def _quad(function: ScalarFunction, lower: float = -np.inf) -> float:
+    return float(integrate.quad(function, lower, np.inf, epsabs=1e-12, epsrel=1e-10)[0])
 
 
-twoafc_link = Link(
-    name="twoafc",
-    p_guess=0.5,
-    linkinv=_twoafc_linkinv,
-    linkfun=_twoafc_linkfun,
-    mu_eta=_twoafc_mu_eta,
-)
-
-
-# =============================================================================
-# Duo-Trio Link
-# =============================================================================
-
-def _duotrio_linkinv(d_prime: NDArray) -> NDArray:
-    """Duo-trio: d-prime to proportion correct.
-
-    pc = Phi(d/sqrt(2)) * Phi(d/sqrt(6)) + (1-Phi(d/sqrt(2))) * (1-Phi(d/sqrt(6)))
-
-    This simplifies to:
-    pc = 1 - Phi(d/sqrt(2)) - Phi(d/sqrt(6)) + 2*Phi(d/sqrt(2))*Phi(d/sqrt(6))
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    pnorm_2 = stats.norm.cdf(d_prime / np.sqrt(2))
-    pnorm_6 = stats.norm.cdf(d_prime / np.sqrt(6))
-    pc = 1 - pnorm_2 - pnorm_6 + 2 * pnorm_2 * pnorm_6
-    return np.clip(pc, 0.5, 1.0)
-
-
-def _duotrio_linkfun(pc: NDArray) -> NDArray:
-    """Duo-trio: proportion correct to d-prime (numerical inversion)."""
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-    result = np.zeros_like(pc)
-
-    for i, p in enumerate(pc):
-        if p <= 0.5:
-            result[i] = 0.0
-        elif p >= 1 - 1e-10:
-            result[i] = np.inf
-        else:
-            # Solve linkinv(d) = p for d
-            def objective(d):
-                return _duotrio_linkinv(np.array([d]))[0] - p
-
-            result[i] = optimize.brentq(objective, 0, _MAX_DPRIME_SEARCH)
-
+def _inverse(
+    values: ArrayLike, guess: float, probability: ScalarFunction
+) -> FloatArray:
+    pc = _array(values)
+    result: FloatArray = pc.copy()
+    result[pc <= guess] = 0
+    result[pc >= 1] = np.inf
+    for index in zip(*np.where((pc > guess) & (pc < 1)), strict=True):
+        target = float(pc[index])
+        result[index] = optimize.brentq(
+            lambda d: (guess if d == 0 else probability(d)) - target, 0, 40, xtol=1e-11
+        )
     return result
 
 
-def _duotrio_mu_eta(d_prime: NDArray) -> NDArray:
-    """Duo-trio: derivative of linkinv."""
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    sqrt_2 = np.sqrt(2)
-    sqrt_6 = np.sqrt(6)
+def _numerical_link(
+    name: str,
+    guess: float,
+    probability: ScalarFunction,
+    slope: ScalarFunction,
+    right_slope: float = 0.0,
+) -> Link:
+    def linkinv(values: ArrayLike) -> FloatArray:
+        d = _array(values)
+        result: FloatArray = d.copy()
+        positive = np.isfinite(d) & (d > 0)
+        result[d <= 0] = guess
+        result[d == np.inf] = 1.0
+        result[positive] = [
+            min(1.0, max(guess, probability(float(x)))) for x in d[positive]
+        ]
+        return result
 
-    pnorm_2 = stats.norm.cdf(d_prime / sqrt_2)
-    pnorm_6 = stats.norm.cdf(d_prime / sqrt_6)
-    dnorm_2 = stats.norm.pdf(d_prime / sqrt_2)
-    dnorm_6 = stats.norm.pdf(d_prime / sqrt_6)
+    def mu_eta(values: ArrayLike) -> FloatArray:
+        d = _array(values)
+        result: FloatArray = d.copy()
+        positive = np.isfinite(d) & (d > 0)
+        result[(d < 0) | (d == np.inf)] = 0.0
+        result[d == 0] = right_slope
+        result[positive] = [max(0.0, slope(float(x))) for x in d[positive]]
+        return result
 
-    # d/d(d') of pc
-    deriv = (
-        -dnorm_2 / sqrt_2
-        - dnorm_6 / sqrt_6
-        + 2 * (dnorm_2 / sqrt_2 * pnorm_6 + pnorm_2 * dnorm_6 / sqrt_6)
+    return Link(
+        name, guess, linkinv, lambda pc: _inverse(pc, guess, probability), mu_eta
     )
-    return np.maximum(deriv, 0)
 
 
-duotrio_link = Link(
-    name="duotrio",
-    p_guess=0.5,
-    linkinv=_duotrio_linkinv,
-    linkfun=_duotrio_linkfun,
-    mu_eta=_duotrio_mu_eta,
-)
+def _twoafc_linkinv(d_prime: ArrayLike) -> FloatArray:
+    return np.asarray(special.ndtr(np.maximum(0, _array(d_prime)) / sqrt(2)))
 
 
-# =============================================================================
-# Triangle Link
-# =============================================================================
-
-def _triangle_linkinv(d_prime: NDArray) -> NDArray:
-    """Triangle: d-prime to proportion correct.
-
-    pc = P(F > 3) where F ~ F(1, 1, ncp=d^2 * 2/3)
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-
-    # Handle d_prime = 0 separately (gives p_guess = 1/3)
-    zero_mask = d_prime == 0
-    result[zero_mask] = 1 / 3
-
-    # For d_prime > 0, use non-central F distribution
-    pos_mask = d_prime > 0
-    if np.any(pos_mask):
-        ncp = d_prime[pos_mask] ** 2 * 2 / 3
-        result[pos_mask] = stats.ncf.sf(3, 1, 1, ncp)
-
-    return np.clip(result, 1 / 3, 1.0)
+def _twoafc_linkfun(pc: ArrayLike) -> FloatArray:
+    return np.asarray(sqrt(2) * special.ndtri(np.clip(_array(pc), 0.5, 1)))
 
 
-def _triangle_linkfun(pc: NDArray) -> NDArray:
-    """Triangle: proportion correct to d-prime (numerical inversion)."""
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-    result = np.zeros_like(pc)
-
-    for i, p in enumerate(pc):
-        if p <= 1 / 3:
-            result[i] = 0.0
-        elif p >= 1 - 1e-10:
-            result[i] = np.inf
-        else:
-            def objective(d):
-                return _triangle_linkinv(np.array([d]))[0] - p
-
-            result[i] = optimize.brentq(objective, 0, _MAX_DPRIME_SEARCH)
-
+def _twoafc_mu_eta(d_prime: ArrayLike) -> FloatArray:
+    d = _array(d_prime)
+    result: FloatArray = np.where(d < 0, 0.0, np.exp(-(d**2) / 4) / (2 * sqrt(pi)))
     return result
 
 
-def _triangle_mu_eta(d_prime: NDArray) -> NDArray:
-    """Triangle: derivative of linkinv.
+twoafc_link = Link("twoafc", 0.5, _twoafc_linkinv, _twoafc_linkfun, _twoafc_mu_eta)
 
-    Using the formula from sensR:
-    d/d(d') of pc = sqrt(2/3) * dnorm(d/sqrt(6)) * (Phi(d/sqrt(2)) - Phi(-d/sqrt(2)))
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    sqrt_2 = np.sqrt(2)
-    sqrt_6 = np.sqrt(6)
 
-    deriv = (
-        np.sqrt(2 / 3)
-        * stats.norm.pdf(d_prime / sqrt_6)
-        * (stats.norm.cdf(d_prime / sqrt_2) - stats.norm.cdf(-d_prime / sqrt_2))
+def _duotrio_probability(d: float) -> float:
+    a = special.ndtr(-d / sqrt(2))
+    b = special.ndtr(-d / sqrt(6))
+    return float(1 - (a + b - 2 * a * b))
+
+
+def _duotrio_slope(d: float) -> float:
+    a = d / sqrt(2)
+    b = d / sqrt(6)
+    return float(
+        _normal_pdf(a) * special.erf(b / sqrt(2)) / sqrt(2)
+        + _normal_pdf(b) * special.erf(a / sqrt(2)) / sqrt(6)
     )
-    return np.maximum(deriv, 0)
 
 
-triangle_link = Link(
-    name="triangle",
-    p_guess=1 / 3,
-    linkinv=_triangle_linkinv,
-    linkfun=_triangle_linkfun,
-    mu_eta=_triangle_mu_eta,
+duotrio_link = _numerical_link("duotrio", 0.5, _duotrio_probability, _duotrio_slope)
+
+
+def _triangle_slope(d: float) -> float:
+    return float(sqrt(2 / 3) * _normal_pdf(d / sqrt(6)) * special.erf(d / 2))
+
+
+def _triangle_probability(d: float) -> float:
+    return 1.0 if d >= 24 else 1 - _quad(_triangle_slope, lower=d)
+
+
+triangle_link = _numerical_link(
+    "triangle", 1 / 3, _triangle_probability, _triangle_slope
 )
 
 
-# =============================================================================
-# Three-AFC Link
-# =============================================================================
+def _threeafc_probability(d: float) -> float:
+    if d >= 24:
+        return 1.0
 
-def _threeafc_integrand(x: float, d: float) -> float:
-    """Integrand for 3-AFC psychometric function."""
-    return stats.norm.pdf(x - d) * stats.norm.cdf(x) ** 2
+    def failure(z: float) -> float:
+        q = special.ndtr(-z - d / 2)
+        return float(_normal_pdf(z - d / 2) * q * (2 - q))
+
+    return 1 - _quad(failure)
 
 
-def _threeafc_linkinv(d_prime: NDArray) -> NDArray:
-    """Three-AFC: d-prime to proportion correct.
+def _threeafc_slope(d: float) -> float:
+    return float(exp(-d * d / 4) * special.ndtr(d / sqrt(6)) / sqrt(pi))
 
-    pc = integral of phi(x-d) * Phi(x)^2 from -inf to inf
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
 
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d == 0:
-            result[i] = 1 / 3
-        else:
-            result[i], _ = integrate.quad(
-                _threeafc_integrand, -np.inf, np.inf, args=(d,)
+threeafc_link = _numerical_link(
+    "threeafc", 1 / 3, _threeafc_probability, _threeafc_slope, 1 / (2 * sqrt(pi))
+)
+
+
+def _tetrad_probability(d: float) -> float:
+    if d >= 24:
+        return 1.0
+
+    def failure(z: float) -> float:
+        lower = special.ndtr(z - d / 2)
+        return float(
+            _normal_pdf(z + d / 2) * lower * (2 * special.ndtr(z + d / 2) - lower)
+        )
+
+    return 1 - 2 * _quad(failure)
+
+
+def _tetrad_slope(d: float) -> float:
+    return float(2 * exp(-d * d / 4) * special.erf(d / sqrt(12)) / sqrt(pi))
+
+
+tetrad_link = _numerical_link("tetrad", 1 / 3, _tetrad_probability, _tetrad_slope)
+
+
+def _hexad_probability(d: float) -> float:
+    if d >= 24:
+        return 1.0
+
+    def omitted(z: float) -> float:
+        x = z - d / 2
+        q = special.ndtr(-x - d)
+        return float(_normal_pdf(x) * special.ndtr(-x) ** 2 * q * (3 - q * (3 - q)))
+
+    def reversed_order(z: float) -> float:
+        x = z + d / 2
+        return float(_normal_pdf(x) * special.ndtr(-x) ** 2 * special.ndtr(x - d) ** 3)
+
+    return 1 - 3 * (_quad(omitted) - _quad(reversed_order))
+
+
+def _hexad_slope(d: float) -> float:
+    if d >= 24:
+        return 0.0
+
+    def derivative(z: float) -> float:
+        upper = z + d / 2
+        lower = z - d / 2
+        a = special.ndtr(upper) * special.ndtr(-lower)
+        b = special.ndtr(lower) * special.ndtr(-upper)
+        return float(9 * _normal_pdf(upper) * _normal_pdf(lower) * (a - b) * (a + b))
+
+    return _quad(derivative)
+
+
+hexad_link = _numerical_link("hexad", 0.1, _hexad_probability, _hexad_slope)
+
+
+# The normal rule integrates the middle observation. The Legendre rule
+# integrates the gap to the other pair inside the two eligible cuts.
+_normal_nodes, _normal_weights = special.roots_hermitenorm(64)
+_legendre_nodes, _legendre_weights = special.roots_legendre(48)
+_middle = _normal_nodes[:, None]
+_gap = (_legendre_nodes[None, :] + 1) / 2
+_weights = np.outer(_normal_weights / sqrt(2 * pi), _legendre_weights / 2)
+
+
+def _twofive_probability(d: float, forgiving: bool) -> float:
+    if d == 0:
+        return 0.4 if forgiving else 0.1
+    if abs(d) >= 32:
+        return 1.0
+
+    max_gap = max(24.0, abs(d) + 14.0)
+    lower = _middle - max_gap * _gap
+    upper = _middle + max_gap * _gap
+    density = np.exp(-(upper**2) / 2) / sqrt(2 * pi)
+    survival = special.ndtr(-upper)
+    cdf = special.ndtr(lower)
+
+    def omitted(shift: float) -> float:
+        density_minus = np.exp(-((upper - shift) ** 2) / 2) / sqrt(2 * pi)
+        density_plus = np.exp(-((upper + shift) ** 2) / 2) / sqrt(2 * pi)
+        survival_minus = special.ndtr(shift - upper)
+        survival_plus = special.ndtr(-shift - upper)
+        cdf_minus = special.ndtr(lower - shift)
+        cdf_plus = special.ndtr(lower + shift)
+
+        # Failure means a mixed pair, or a majority pair without forgiveness.
+        # The terms condition on which population supplies the middle value.
+        mixed = (
+            density_plus * survival_plus * cdf_plus
+            + (density_minus * survival + density * survival_minus) * cdf_minus
+        ) * cdf
+        failure = 12 * mixed
+        if not forgiving:
+            majority = (
+                density_minus * survival_minus * cdf**2
+                + (density * survival_plus + density_plus * survival) * cdf_plus**2
             )
+            failure += 6 * majority
+        return float(np.sum(_weights * failure) * max_gap)
 
-    return np.clip(result.reshape(d_prime.shape), 1 / 3, 1.0)
+    return 1 - omitted(d) - omitted(-d)
 
 
-def _threeafc_linkfun(pc: NDArray) -> NDArray:
-    """Three-AFC: proportion correct to d-prime (numerical inversion)."""
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-    result = np.zeros_like(pc)
+def _twofive_link(forgiving: bool) -> Link:
+    def probability(d: float) -> float:
+        return _twofive_probability(d, forgiving)
 
-    for i, p in enumerate(pc):
-        if p <= 1 / 3:
-            result[i] = 0.0
-        elif p >= 1 - 1e-10:
-            result[i] = np.inf
-        else:
-            def objective(d):
-                return _threeafc_linkinv(np.array([d]))[0] - p
+    def slope(d: float) -> float:
+        # The unclamped probability is even, including near the origin.
+        h = 1e-4
+        return (
+            probability(d - 2 * h)
+            - 8 * probability(d - h)
+            + 8 * probability(d + h)
+            - probability(d + 2 * h)
+        ) / (12 * h)
 
-            result[i] = optimize.brentq(objective, 0, _MAX_DPRIME_SEARCH)
+    name, guess = ("twofivef", 0.4) if forgiving else ("twofive", 0.1)
+    return _numerical_link(name, guess, probability, slope)
 
-    return result
 
+twofive_link = _twofive_link(False)
+twofivef_link = _twofive_link(True)
 
-def _threeafc_integrand_deriv(x: float, d: float) -> float:
-    """Integrand for derivative of 3-AFC psychometric function."""
-    return (x - d) * stats.norm.pdf(x - d) * stats.norm.cdf(x) ** 2
-
-
-def _threeafc_mu_eta(d_prime: NDArray) -> NDArray:
-    """Three-AFC: derivative of linkinv."""
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d == 0:
-            result[i] = 0  # Derivative is 0 at d=0
-        else:
-            deriv, _ = integrate.quad(
-                _threeafc_integrand_deriv, -np.inf, np.inf, args=(d,)
-            )
-            result[i] = deriv
-
-    return np.maximum(result.reshape(d_prime.shape), 0)
-
-
-threeafc_link = Link(
-    name="threeafc",
-    p_guess=1 / 3,
-    linkinv=_threeafc_linkinv,
-    linkfun=_threeafc_linkfun,
-    mu_eta=_threeafc_mu_eta,
-)
-
-
-# =============================================================================
-# Tetrad Link (Unspecified)
-# =============================================================================
-
-def _tetrad_integrand(z: float, d: float) -> float:
-    """Integrand for tetrad psychometric function."""
-    pnorm_z = stats.norm.cdf(z)
-    pnorm_zd = stats.norm.cdf(z - d)
-    return stats.norm.pdf(z) * (2 * pnorm_z * pnorm_zd - pnorm_zd ** 2)
-
-
-def _tetrad_linkinv(d_prime: NDArray) -> NDArray:
-    """Tetrad: d-prime to proportion correct.
-
-    pc = 1 - 2 * integral of phi(z) * (2*Phi(z)*Phi(z-d) - Phi(z-d)^2)
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d == 0:
-            result[i] = 1 / 3
-        else:
-            integral, _ = integrate.quad(
-                _tetrad_integrand, -np.inf, np.inf, args=(d,)
-            )
-            result[i] = 1 - 2 * integral
-
-    return np.clip(result.reshape(d_prime.shape), 1 / 3, 1.0)
-
-
-def _tetrad_linkfun(pc: NDArray) -> NDArray:
-    """Tetrad: proportion correct to d-prime (numerical inversion)."""
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-    result = np.zeros_like(pc)
-
-    for i, p in enumerate(pc):
-        if p <= 1 / 3:
-            result[i] = 0.0
-        elif p >= 1 - 1e-10:
-            result[i] = np.inf
-        else:
-            def objective(d):
-                return _tetrad_linkinv(np.array([d]))[0] - p
-
-            result[i] = optimize.brentq(objective, 0, _MAX_DPRIME_SEARCH)
-
-    return result
-
-
-def _tetrad_mu_eta(d_prime: NDArray) -> NDArray:
-    """Tetrad: derivative of linkinv (numerical)."""
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-    h = 1e-6
-
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d < h:
-            result[i] = 0
-        else:
-            # Numerical derivative
-            f_plus = _tetrad_linkinv(np.array([d + h]))[0]
-            f_minus = _tetrad_linkinv(np.array([d - h]))[0]
-            result[i] = (f_plus - f_minus) / (2 * h)
-
-    return np.maximum(result.reshape(d_prime.shape), 0)
-
-
-tetrad_link = Link(
-    name="tetrad",
-    p_guess=1 / 3,
-    linkinv=_tetrad_linkinv,
-    linkfun=_tetrad_linkfun,
-    mu_eta=_tetrad_mu_eta,
-)
-
-
-# =============================================================================
-# Hexad Link
-# =============================================================================
-
-def _hexad_linkinv(d_prime: NDArray) -> NDArray:
-    """Hexad: d-prime to proportion correct.
-
-    Based on choosing 2 from 6 samples (3 of each type).
-    Uses the tetrad linkinv as building block.
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-
-    # Hexad pc is related to tetrad pc
-    # pc_hexad = pc_tetrad^2 - 2*pc_tetrad*(1-pc_tetrad)/3
-    # This is a simplification; the actual formula involves combinatorics
-    # For now, use numerical integration based on sensR
-
-    # From sensR: hexad uses a specific formula
-    # pc = sum over combinations...
-
-    # Simplified approach matching sensR behavior:
-    pc_tetrad = _tetrad_linkinv(d_prime)
-    # This is an approximation - the actual hexad involves more complex combinatorics
-    # For accurate results, we'd need to implement the full formula from sensR
-
-    # Using the relationship from sensR's hexad link
-    result = np.zeros_like(d_prime)
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d == 0:
-            result[i] = 0.1  # p_guess for hexad
-        elif d > 10:
-            result[i] = 1.0
-        else:
-            # Use numerical integration for hexad
-            # This is the probability of correctly identifying the odd samples
-            # in a 6-sample test (3 of each type)
-            def integrand(x):
-                return (
-                    stats.norm.pdf(x)
-                    * stats.norm.cdf(x) ** 2
-                    * stats.norm.cdf(x - d) ** 3
-                )
-
-            p1, _ = integrate.quad(integrand, -np.inf, np.inf)
-
-            def integrand2(x):
-                return (
-                    stats.norm.pdf(x - d)
-                    * stats.norm.cdf(x - d) ** 2
-                    * stats.norm.cdf(x) ** 3
-                )
-
-            p2, _ = integrate.quad(integrand2, -np.inf, np.inf)
-            result[i] = 3 * (p1 + p2)
-
-    return np.clip(result.reshape(d_prime.shape), 0.1, 1.0)
-
-
-def _hexad_linkfun(pc: NDArray) -> NDArray:
-    """Hexad: proportion correct to d-prime (numerical inversion)."""
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-    result = np.zeros_like(pc)
-
-    for i, p in enumerate(pc):
-        if p <= 0.1:
-            result[i] = 0.0
-        elif p >= 1 - 1e-10:
-            result[i] = np.inf
-        else:
-            def objective(d):
-                return _hexad_linkinv(np.array([d]))[0] - p
-
-            result[i] = optimize.brentq(objective, 0, _MAX_DPRIME_SEARCH)
-
-    return result
-
-
-def _hexad_mu_eta(d_prime: NDArray) -> NDArray:
-    """Hexad: derivative of linkinv (numerical)."""
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-    h = 1e-6
-
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d < h:
-            result[i] = 0
-        else:
-            f_plus = _hexad_linkinv(np.array([d + h]))[0]
-            f_minus = _hexad_linkinv(np.array([d - h]))[0]
-            result[i] = (f_plus - f_minus) / (2 * h)
-
-    return np.maximum(result.reshape(d_prime.shape), 0)
-
-
-hexad_link = Link(
-    name="hexad",
-    p_guess=0.1,
-    linkinv=_hexad_linkinv,
-    linkfun=_hexad_linkfun,
-    mu_eta=_hexad_mu_eta,
-)
-
-
-# =============================================================================
-# Two-out-of-Five Links
-# =============================================================================
-
-def _twofive_linkinv(d_prime: NDArray) -> NDArray:
-    """Two-out-of-five: d-prime to proportion correct.
-
-    Probability of correctly selecting 2 odd samples from 5 (2 odd, 3 not odd).
-    p_guess = 1/10 (1 correct way out of C(5,2)=10 ways)
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d == 0:
-            result[i] = 0.1
-        elif d > 10:
-            result[i] = 1.0
-        else:
-            # Integration-based approach
-            def integrand(x):
-                return (
-                    stats.norm.pdf(x)
-                    * stats.norm.cdf(x) ** 2
-                    * (1 - stats.norm.cdf(x - d)) ** 2
-                    * stats.norm.cdf(x - d)
-                )
-
-            # This needs the correct formula from sensR
-            # Simplified version:
-            pc_tet = _tetrad_linkinv(np.array([d]))[0]
-            result[i] = pc_tet ** 2  # Approximation
-
-    return np.clip(result.reshape(d_prime.shape), 0.1, 1.0)
-
-
-def _twofive_linkfun(pc: NDArray) -> NDArray:
-    """Two-out-of-five: proportion correct to d-prime."""
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-    result = np.zeros_like(pc)
-
-    for i, p in enumerate(pc):
-        if p <= 0.1:
-            result[i] = 0.0
-        elif p >= 1 - 1e-10:
-            result[i] = np.inf
-        else:
-            def objective(d):
-                return _twofive_linkinv(np.array([d]))[0] - p
-
-            try:
-                result[i] = optimize.brentq(objective, 0, _MAX_DPRIME_SEARCH)
-            except ValueError:
-                result[i] = 0.0
-
-    return result
-
-
-def _twofive_mu_eta(d_prime: NDArray) -> NDArray:
-    """Two-out-of-five: derivative (numerical)."""
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-    h = 1e-6
-
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d < h:
-            result[i] = 0
-        else:
-            f_plus = _twofive_linkinv(np.array([d + h]))[0]
-            f_minus = _twofive_linkinv(np.array([d - h]))[0]
-            result[i] = (f_plus - f_minus) / (2 * h)
-
-    return np.maximum(result.reshape(d_prime.shape), 0)
-
-
-twofive_link = Link(
-    name="twofive",
-    p_guess=0.1,
-    linkinv=_twofive_linkinv,
-    linkfun=_twofive_linkfun,
-    mu_eta=_twofive_mu_eta,
-)
-
-
-def _twofivef_linkinv(d_prime: NDArray) -> NDArray:
-    """Two-out-of-five (specified/forced): d-prime to proportion correct.
-
-    p_guess = 2/5 (more lenient scoring)
-    """
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-
-    # For twofiveF, the guessing probability is 2/5
-    # This is a "specified" version where partial credit is given
-    pc_twoafc = _twoafc_linkinv(d_prime)
-
-    # Approximation based on relationship to 2AFC
-    result = 0.4 + 0.6 * (pc_twoafc - 0.5) / 0.5
-
-    return np.clip(result, 0.4, 1.0)
-
-
-def _twofivef_linkfun(pc: NDArray) -> NDArray:
-    """Two-out-of-five (specified): proportion correct to d-prime."""
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-    result = np.zeros_like(pc)
-
-    for i, p in enumerate(pc):
-        if p <= 0.4:
-            result[i] = 0.0
-        elif p >= 1 - 1e-10:
-            result[i] = np.inf
-        else:
-            def objective(d):
-                return _twofivef_linkinv(np.array([d]))[0] - p
-
-            try:
-                result[i] = optimize.brentq(objective, 0, _MAX_DPRIME_SEARCH)
-            except ValueError:
-                result[i] = 0.0
-
-    return result
-
-
-def _twofivef_mu_eta(d_prime: NDArray) -> NDArray:
-    """Two-out-of-five (specified): derivative (numerical)."""
-    d_prime = np.asarray(d_prime, dtype=np.float64)
-    result = np.zeros_like(d_prime)
-    h = 1e-6
-
-    for i, d in enumerate(np.atleast_1d(d_prime)):
-        if d < h:
-            result[i] = 0
-        else:
-            f_plus = _twofivef_linkinv(np.array([d + h]))[0]
-            f_minus = _twofivef_linkinv(np.array([d - h]))[0]
-            result[i] = (f_plus - f_minus) / (2 * h)
-
-    return np.maximum(result.reshape(d_prime.shape), 0)
-
-
-twofivef_link = Link(
-    name="twofivef",
-    p_guess=0.4,
-    linkinv=_twofivef_linkinv,
-    linkfun=_twofivef_linkfun,
-    mu_eta=_twofivef_mu_eta,
-)
-
-
-# =============================================================================
-# Link Registry
-# =============================================================================
-
-_LINKS: dict[Protocol, Link] = {
+_LINKS = {
     Protocol.DUOTRIO: duotrio_link,
     Protocol.TRIANGLE: triangle_link,
     Protocol.TWOAFC: twoafc_link,
@@ -646,145 +287,48 @@ _LINKS: dict[Protocol, Link] = {
 }
 
 
-def get_link(method: str | Protocol) -> Link:
-    """Get the link function object for a protocol.
-
-    Parameters
-    ----------
-    method : str or Protocol
-        The discrimination protocol.
-
-    Returns
-    -------
-    Link
-        The link function object for the protocol.
-
-    Examples
-    --------
-    >>> link = get_link("triangle")
-    >>> link.p_guess
-    0.3333333333333333
-    >>> link.linkinv(np.array([1.5]))
-    array([0.628...])
-    """
+def get_link(method: str | Protocol, *, double: bool = False) -> Link:
+    """Get the single or double psychometric link for a protocol."""
     protocol = parse_protocol(method)
+    if double:
+        from senspy.links.double import get_double_link
+
+        link = get_double_link(f"double_{protocol.value}")
+        return Link(
+            link.name,
+            link.p_guess,
+            lambda x: _array(link.linkinv(x)),
+            lambda x: _array(link.linkfun(x)),
+            lambda x: _array(link.mu_eta(x)),
+        )
     return _LINKS[protocol]
 
 
-# =============================================================================
-# User-Facing Functions
-# =============================================================================
-
 def psy_fun(
-    d_prime: ArrayLike,
-    method: str | Protocol = "triangle",
-) -> NDArray[np.floating]:
-    """Convert d-prime to proportion correct.
-
-    Parameters
-    ----------
-    d_prime : array_like
-        Sensitivity (d-prime). Must be non-negative.
-    method : str or Protocol, default "triangle"
-        Discrimination protocol.
-
-    Returns
-    -------
-    ndarray
-        Proportion correct corresponding to the d-prime value(s).
-
-    Notes
-    -----
-    Corresponds to `psyfun()` in sensR's utils.R.
-
-    Examples
-    --------
-    >>> psy_fun(1.5, method="triangle")
-    array([0.628...])
-    >>> psy_fun([0, 1, 2], method="twoafc")
-    array([0.5  , 0.76..., 0.92...])
-    """
-    d_prime = np.atleast_1d(np.asarray(d_prime, dtype=np.float64))
-
-    if np.any(d_prime < 0):
+    d_prime: ArrayLike, method: str | Protocol = "triangle", *, double: bool = False
+) -> FloatArray:
+    """Convert nonnegative d-prime to proportion correct."""
+    d = _array(d_prime)
+    if np.any(d < 0):
         raise ValueError("d_prime must be non-negative")
-
-    link = get_link(method)
-    return link.linkinv(d_prime)
+    return get_link(method, double=double).linkinv(d)
 
 
 def psy_inv(
-    pc: ArrayLike,
-    method: str | Protocol = "triangle",
-) -> NDArray[np.floating]:
-    """Convert proportion correct to d-prime.
-
-    Parameters
-    ----------
-    pc : array_like
-        Proportion correct. Must be in [p_guess, 1].
-    method : str or Protocol, default "triangle"
-        Discrimination protocol.
-
-    Returns
-    -------
-    ndarray
-        D-prime corresponding to the proportion correct value(s).
-
-    Notes
-    -----
-    Corresponds to `psyinv()` in sensR's utils.R.
-
-    Examples
-    --------
-    >>> psy_inv(0.628, method="triangle")
-    array([1.5...])
-    >>> psy_inv(0.8, method="twoafc")
-    array([1.19...])
-    """
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-
-    if np.any(pc < 0) or np.any(pc > 1):
+    pc: ArrayLike, method: str | Protocol = "triangle", *, double: bool = False
+) -> FloatArray:
+    """Convert proportion correct to d-prime, with zero at or below chance."""
+    pc = _array(pc)
+    if np.any((pc < 0) | (pc > 1)):
         raise ValueError("pc must be in [0, 1]")
-
-    link = get_link(method)
-    return link.linkfun(pc)
+    return get_link(method, double=double).linkfun(pc)
 
 
 def psy_deriv(
-    d_prime: ArrayLike,
-    method: str | Protocol = "triangle",
-) -> NDArray[np.floating]:
-    """Compute the derivative of the psychometric function.
-
-    This is d(pc)/d(d'), used in the delta method for standard error
-    calculations.
-
-    Parameters
-    ----------
-    d_prime : array_like
-        Sensitivity (d-prime). Must be non-negative.
-    method : str or Protocol, default "triangle"
-        Discrimination protocol.
-
-    Returns
-    -------
-    ndarray
-        Derivative of pc with respect to d-prime.
-
-    Notes
-    -----
-    Corresponds to `psyderiv()` in sensR's utils.R.
-
-    Examples
-    --------
-    >>> psy_deriv(1.5, method="triangle")
-    array([0.29...])
-    """
-    d_prime = np.atleast_1d(np.asarray(d_prime, dtype=np.float64))
-
-    if np.any(d_prime < 0):
+    d_prime: ArrayLike, method: str | Protocol = "triangle", *, double: bool = False
+) -> FloatArray:
+    """Compute the probability derivative, using the right derivative at zero."""
+    d = _array(d_prime)
+    if np.any(d < 0):
         raise ValueError("d_prime must be non-negative")
-
-    link = get_link(method)
-    return link.mu_eta(d_prime)
+    return get_link(method, double=double).mu_eta(d)

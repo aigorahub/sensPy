@@ -8,14 +8,13 @@ import pytest
 from numpy.testing import assert_allclose
 
 from senspy.links.double import (
-    get_double_link,
-    double_twoafc_link,
     double_duotrio_link,
-    double_triangle_link,
-    double_threeafc_link,
     double_tetrad_link,
+    double_threeafc_link,
+    double_triangle_link,
+    double_twoafc_link,
+    get_double_link,
 )
-
 
 # Load golden values from sensR
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -264,3 +263,41 @@ class TestDoubleLinksGoldenValidation:
                 computed_p, expected_p, rtol=1e-6,
                 err_msg=f"{method} at d'={d}: expected {expected_p}, got {computed_p}"
             )
+
+@pytest.mark.parametrize("name", ["twoafc", "duotrio", "triangle", "threeafc", "tetrad"])
+def test_double_protocol_api(name):
+    from senspy import betabin, discrim, psy_deriv, psy_fun, psy_inv, rescale
+    from senspy.links import get_link
+
+    eta = np.array([[0., 1.], [2., 3.]])
+    single = psy_fun(eta, name)
+    double = psy_fun(eta, name, double=True)
+    assert_allclose(double, single**2, atol=1e-14)
+    assert_allclose(psy_inv(double, name, double=True), eta, atol=1e-10)
+    assert_allclose(
+        psy_deriv(eta, name, double=True),
+        2 * single * psy_deriv(eta, name),
+        atol=1e-12,
+    )
+    assert get_link(name, double=True).p_guess == get_link(name).p_guess**2
+    fit = discrim(7, 10, method=name, double=True)
+    assert fit.double
+    assert fit.d_prime == pytest.approx(psy_inv(.7, name, double=True)[0])
+    assert rescale(pc=.7, method=name, double=True).d_prime == pytest.approx(fit.d_prime)
+
+    bb = betabin([[2, 10], [5, 10], [9, 10]], method=name, double=True, vcov=False)
+    assert bb.double
+    expected = rescale(pd=bb.mu, method=name, double=True)
+    assert bb.summary().estimates["pc"] == pytest.approx(expected.pc)
+
+
+def test_double_link_return_shapes_and_exact_right_derivatives():
+    two = double_twoafc_link()
+    three = double_threeafc_link()
+    for function in (two.linkinv, two.linkfun, two.mu_eta):
+        assert isinstance(function(.5), float)
+        assert function(np.array([.5])).shape == (1,)
+        assert function(np.full((2, 2), .5)).shape == (2, 2)
+    assert two.mu_eta(0.) == pytest.approx(1 / (2*np.sqrt(np.pi)))
+    assert three.mu_eta(0.) == pytest.approx(1 / (3*np.sqrt(np.pi)))
+    assert np.isfinite(two.linkfun(np.nextafter(1.0, 0.0)))
