@@ -9,24 +9,27 @@ For the general discrimination power function, see senspy.power.discrim_power.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy import optimize, stats
-from scipy.special import gammaln
+from scipy.special import gammaln, xlogy
 
-from senspy.simulation import samediff_sim
 from senspy.samediff import samediff
-from senspy.twoac import _estimate_2ac, _nll_2ac
+from senspy.simulation import samediff_sim
+from senspy.twoac import _log_prob_2ac, _lr_test_2ac
+from senspy.utils.stats import normal_pvalue
 
 
 def samediff_power(
     n: int = 1000,
     tau: float = 1.0,
     delta: float = 1.0,
-    Ns: int = 10,
-    Nd: int = 10,
+    # Preserve the public keyword names used for same and different sample counts.
+    Ns: int = 10,  # noqa: N803
+    Nd: int = 10,  # noqa: N803
     alpha: float = 0.05,
     random_state: int | np.random.Generator | None = None,
 ) -> float:
@@ -140,7 +143,9 @@ def samediff_power(
                 return -np.sum(counts * np.log(probs))
 
             try:
-                res = optimize.minimize_scalar(nll_delta_zero, bounds=(1e-6, 20), method="bounded")
+                res = optimize.minimize_scalar(
+                    nll_delta_zero, bounds=(1e-6, 20), method="bounded"
+                )
                 ll_null = -res.fun
             except (ValueError, RuntimeError):
                 continue
@@ -161,7 +166,7 @@ def samediff_power(
     # Power = fraction of p-values < alpha (ignoring NaN)
     valid_pvals = p_values[~np.isnan(p_values)]
     if len(valid_pvals) == 0:
-        return 0.0
+        return float("nan")
 
     power = np.mean(valid_pvals < alpha)
     return float(power)
@@ -180,9 +185,9 @@ class TwoACPowerResult:
     samples : int
         Total number of possible outcomes for this sample size.
     discarded : int
-        Number of outcomes not evaluated (probability mass < tol).
+        Number of outcomes excluded from the power sum.
     kept : int
-        Number of outcomes evaluated.
+        Number of outcomes retained in the power sum.
     p : NDArray[np.float64]
         Probability vector of the multinomial distribution.
     """
@@ -263,7 +268,7 @@ def twoac_power(
     # Validate inputs
     if tau <= 0:
         raise ValueError("'tau' must be positive")
-    if not isinstance(size, int) or size < 2 or size > 5000:
+    if not isinstance(size, Integral) or size < 2 or size > 5000:
         raise ValueError("'size' must be an integer between 2 and 5000")
     if not 0 < alpha < 1:
         raise ValueError("'alpha' must be between 0 and 1")
@@ -272,114 +277,64 @@ def twoac_power(
     if alternative not in ("two.sided", "less", "greater"):
         raise ValueError("'alternative' must be 'two.sided', 'less', or 'greater'")
 
-    n = size
+    n = int(size)
 
-    # Generate all possible outcomes: (n_A, n_no_pref, n_B) where sum = n
-    # For n observations, enumerate all (y1, y2, y3) with y1 + y2 + y3 = n
-    outcomes = []
-    for j in range(n + 1):
-        for k in range(j + 1):
-            outcomes.append([n - j, k, j - k])
-    Y = np.array(outcomes)
+    outcomes = np.concatenate(
+        [
+            np.column_stack(
+                (np.full(j + 1, n - j), np.arange(j + 1), np.arange(j, -1, -1))
+            )
+            for j in range(n + 1)
+        ]
+    )
+    pvec = np.exp(_log_prob_2ac(tau, d_prime))
+    pvec_null = np.exp(_log_prob_2ac(tau, d_prime_0))
+    log_coeff = gammaln(n + 1) - np.sum(gammaln(outcomes + 1), axis=1)
 
-    # Compute probability vector from tau and d_prime
-    sqrt2 = np.sqrt(2)
-    p1 = stats.norm.cdf(-tau, loc=d_prime, scale=sqrt2)
-    p2 = stats.norm.cdf(tau, loc=d_prime, scale=sqrt2) - p1
-    p3 = 1 - p1 - p2
-    pvec = np.array([p1, p2, p3])
+    def mass(probability: NDArray[np.float64]) -> NDArray[np.float64]:
+        return np.asarray(
+            np.exp(log_coeff + np.sum(xlogy(outcomes, probability), axis=1))
+        )
 
-    # Compute multinomial probabilities for each outcome
-    def log_dmultinom(x, prob):
-        """Log multinomial probability."""
-        n = np.sum(x)
-        log_coef = gammaln(n + 1) - np.sum(gammaln(x + 1))
-        # Handle zero probabilities
-        log_prob = np.zeros_like(x, dtype=float)
-        mask = x > 0
-        log_prob[mask] = x[mask] * np.log(prob[mask])
-        return log_coef + np.sum(log_prob)
-
-    dmult = np.array([np.exp(log_dmultinom(y, pvec)) for y in Y])
-
-    # Discard outcomes with very low probability
-    sdmult = np.sort(dmult)
-    cumsum_sorted = np.cumsum(sdmult)
-    no_discard = np.sum(cumsum_sorted < tol)
-
-    if no_discard == 0:
-        keep = np.ones(len(dmult), dtype=bool)
+    alternative_mass = mass(pvec)
+    null_mass = mass(pvec_null)
+    sorted_mass = np.sort(alternative_mass)
+    discarded = int(np.sum(np.cumsum(sorted_mass) < tol))
+    keep = np.ones(len(outcomes), dtype=bool)
+    if discarded > 0:
+        cutoff = sorted_mass[discarded - 1]
+        keep = (
+            alternative_mass >= cutoff
+            if sorted_mass[discarded] == cutoff
+            else alternative_mass > cutoff
+        )
+    active = keep | (null_mass > 0)
+    evaluated = outcomes[active]
+    if d_prime_0 == 0:
+        left = evaluated[:, 0]
+        right = evaluated[:, 2]
+        outside = left + right
+        fraction_left = np.divide(
+            2 * left, outside, out=np.ones(len(left)), where=outside > 0
+        )
+        fraction_right = np.divide(
+            2 * right, outside, out=np.ones(len(right)), where=outside > 0
+        )
+        gain = xlogy(left, fraction_left) + xlogy(right, fraction_right)
+        lroot = np.sign(right - left) * np.sqrt(2 * np.maximum(0, gain))
+        pvals = normal_pvalue(lroot, alternative)
     else:
-        threshold = sdmult[no_discard]
-        keep = dmult > threshold
-
-    dmult_kept = dmult[keep]
-    Y_kept = Y[keep]
-
-    # Compute p-values for kept outcomes
-    def lr_pvalue(data, d_prime_0, alternative):
-        """Compute likelihood ratio p-value for a single data point."""
-        x = data.astype(float)
-
-        # Get MLE
-        est = _estimate_2ac(x, compute_vcov=False)
-        d_prime_hat = est["coefficients"][1, 0]
-        log_lik_max = est["log_likelihood"]
-
-        # Compute log-likelihood under null
-        def nll_tau(tau_val):
-            return _nll_2ac(tau_val, d_prime_0, x)
-
-        # Handle special cases
-        if x[1] == 0:
-            if x[0] > 0 and x[2] > 0:
-                result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-                nll_0 = result.fun
-            else:
-                nll_0 = nll_tau(1e-10)  # Approximate for boundary
-        elif x[0] == 0 and x[2] == 0:
-            nll_0 = 0
-        else:
-            result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-            nll_0 = result.fun
-
-        # Signed likelihood root
-        lr_stat = 2 * (log_lik_max + nll_0)
-        if lr_stat < 0:
-            lr_stat = 0
-        lroot = np.sign(d_prime_hat - d_prime_0) * np.sqrt(lr_stat)
-
-        # P-value
-        if alternative == "greater":
-            pval = stats.norm.sf(lroot)
-        elif alternative == "less":
-            pval = stats.norm.cdf(lroot)
-        else:  # two.sided
-            pval = 2 * stats.norm.sf(np.abs(lroot))
-
-        return pval
-
-    pvals = np.array([lr_pvalue(y, d_prime_0, alternative) for y in Y_kept])
-
-    # Compute power from p-value distribution
-    # Sort by p-value to get cumulative distribution
-    idx = np.argsort(pvals)
-    pvals_sorted = pvals[idx]
-    dmult_sorted = dmult_kept[idx]
-    dist = np.cumsum(dmult_sorted)
-
-    if np.any(pvals_sorted <= alpha):
-        power = np.max(dist[pvals_sorted <= alpha])
-        actual_alpha = np.max(pvals_sorted[pvals_sorted <= alpha])
-    else:
-        power = 0.0
-        actual_alpha = 0.0
+        pvals = np.array(
+            [_lr_test_2ac(y, d_prime_0, alternative)[0] for y in evaluated]
+        )
+    reject = np.zeros(len(outcomes), dtype=bool)
+    reject[active] = pvals <= alpha
 
     return TwoACPowerResult(
-        power=float(power),
-        actual_alpha=float(actual_alpha),
-        samples=len(Y),
-        discarded=int(no_discard),
-        kept=int(len(Y) - no_discard),
+        power=float(np.sum(alternative_mass[keep & reject])),
+        actual_alpha=float(np.sum(null_mass[reject])),
+        samples=len(outcomes),
+        discarded=int(np.count_nonzero(~keep)),
+        kept=int(np.count_nonzero(keep)),
         p=np.round(pvec, 4),
     )

@@ -103,10 +103,10 @@ Visualize statistical power:
 
 ```python
 import numpy as np
-from senspy import discrim_power, plot_power_curve
+from senspy import dprime_power, plot_power_curve
 
 d_values = np.linspace(0, 3, 50)
-powers = [discrim_power(d_prime=d, n=100, method="triangle")
+powers = [dprime_power(d_prime_a=d, sample_size=100, method="triangle")
           for d in d_values]
 
 fig = plot_power_curve(d_values, powers, target_power=0.8)
@@ -116,6 +116,7 @@ fig.show()
 ## Sample Size Curves
 
 ```python
+import numpy as np
 from senspy import plot_sample_size_curve
 
 powers = np.linspace(0.5, 0.95, 30)

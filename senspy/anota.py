@@ -1,180 +1,100 @@
-"""A-Not-A (AnotA) protocol for sensory discrimination.
-
-This module implements the A-Not-A discrimination protocol, which is a
-signal detection method where assessors are presented with samples and
-must identify whether each is "A" or "Not-A".
-
-The protocol involves:
-- A samples: n1 presentations, x1 correctly identified as "A"
-- Not-A samples: n2 presentations, x2 correctly identified as "Not-A"
-
-The d-prime is estimated using probit regression.
-
-References
-----------
-Ennis, J.M. (1993). The power of sensory discrimination methods.
-Journal of Sensory Studies, 8(4), 353-370.
-"""
-
-from __future__ import annotations
+"""A-not-A analysis from hit and false alarm counts."""
 
 from dataclasses import dataclass
+from math import isfinite, sqrt
+from numbers import Real
 
 import numpy as np
-from numpy.typing import ArrayLike
 from scipy import stats
-from scipy.stats import fisher_exact
 
 
 @dataclass
 class ANotAResult:
-    """Result from A-Not-A analysis.
-
-    Attributes
-    ----------
-    d_prime : float
-        Estimated d-prime (discriminability).
-    se_d_prime : float
-        Standard error of d-prime.
-    p_value : float
-        P-value from Fisher's exact test.
-    hit_rate : float
-        Proportion of A samples correctly identified (x1/n1).
-    false_alarm_rate : float
-        Proportion of Not-A samples incorrectly identified as A (1 - x2/n2).
-    data : dict
-        Input data: x1, n1, x2, n2.
-    """
+    """Estimates, raw hit and false alarm rates, and the exact p-value."""
 
     d_prime: float
     se_d_prime: float
     p_value: float
     hit_rate: float
     false_alarm_rate: float
-    data: dict
+    data: dict[str, int]
 
 
 def anota(
-    x1: int,
-    n1: int,
-    x2: int,
-    n2: int,
+    x1: int | float | None = None,
+    n1: int | float | None = None,
+    x2: int | float | None = None,
+    n2: int | float | None = None,
+    *,
+    hits: int | float | None = None,
+    n_a: int | float | None = None,
+    false_alarms: int | float | None = None,
+    n_not_a: int | float | None = None,
+    adjustment: str = "macmillan",
 ) -> ANotAResult:
-    """Fit A-Not-A discrimination model.
+    """Estimate d-prime from A-not-A hit and false alarm counts.
 
-    The A-Not-A protocol presents assessors with samples that are either
-    "A" or "Not-A", and they must identify which type each sample is.
+    Provide x1 (hits), n1 (A trials), x2 (false alarms), and n2 (Not-A
+    trials), or use their keyword aliases. Since version 0.3.0, convert
+    previous correct-rejection counts with x2 = n2 - old_x2.
 
-    Parameters
-    ----------
-    x1 : int
-        Number of A samples correctly identified as "A" (hits).
-    n1 : int
-        Total number of A samples presented.
-    x2 : int
-        Number of Not-A samples correctly identified as "Not-A".
-    n2 : int
-        Total number of Not-A samples presented.
-
-    Returns
-    -------
-    ANotAResult
-        Analysis results including d-prime estimate.
-
-    Raises
-    ------
-    ValueError
-        If inputs are invalid.
-
-    Examples
-    --------
-    >>> result = anota(x1=80, n1=100, x2=70, n2=100)
-    >>> print(f"d-prime: {result.d_prime:.3f}")
-    >>> print(f"p-value: {result.p_value:.4f}")
-
-    Notes
-    -----
-    d-prime is computed using probit regression:
-    - Hit rate (H) = x1/n1
-    - False alarm rate (F) = (n2-x2)/n2 = 1 - x2/n2
-    - d' = z(H) - z(F)
-
-    The p-value is from Fisher's exact test for testing whether there
-    is a difference in discrimination ability.
+    The default Macmillan adjustment replaces rates of zero and one
+    with 0.5/n and 1 - 0.5/n. The Hautus adjustment adds 0.5 to successes
+    and one to trials. Set adjustment="none" to use the raw rates,
+    including infinite probits at the endpoints.
     """
-    # Validate inputs
-    for name, val in [("x1", x1), ("n1", n1), ("x2", x2), ("n2", n2)]:
-        if not isinstance(val, (int, np.integer)):
-            if isinstance(val, float) and val == int(val):
-                val = int(val)
-            else:
-                raise ValueError(f"{name} must be a positive integer")
-        if val <= 0:
-            raise ValueError(f"{name} must be a positive integer")
+    if adjustment not in {"none", "macmillan", "hautus"}:
+        raise ValueError("adjustment must be 'none', 'macmillan', or 'hautus'")
 
-    x1, n1, x2, n2 = int(x1), int(n1), int(x2), int(n2)
+    def count(
+        original: int | float | None,
+        alias: int | float | None,
+        name: str,
+        alias_name: str,
+    ) -> int:
+        if original is not None and alias is not None:
+            raise ValueError(f"Specify only one of {name} and {alias_name}")
+        raw = original if original is not None else alias
+        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, Real):
+            raise ValueError(f"{name} must be an integer")
+        if not isfinite(raw) or raw != int(raw) or raw < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+        return int(raw)
 
-    if x1 > n1:
+    hit_count = count(x1, hits, "x1", "hits")
+    a_trials = count(n1, n_a, "n1", "n_a")
+    false_count = count(x2, false_alarms, "x2", "false_alarms")
+    not_a_trials = count(n2, n_not_a, "n2", "n_not_a")
+    if a_trials <= 0 or not_a_trials <= 0:
+        raise ValueError("n1 and n2 must be positive integers")
+    if hit_count > a_trials:
         raise ValueError("x1 cannot exceed n1")
-    if x2 > n2:
+    if false_count > not_a_trials:
         raise ValueError("x2 cannot exceed n2")
 
-    # Compute hit rate and false alarm rate
-    hit_rate = x1 / n1
-    false_alarm_rate = (n2 - x2) / n2  # FA = proportion of Not-A called "A"
+    def probit(k: int, n: int) -> tuple[float, float]:
+        p = k / n
+        if adjustment == "hautus":
+            p = (k + 0.5) / (n + 1)
+        elif adjustment == "macmillan":
+            p = min(max(p, 0.5 / n), 1 - 0.5 / n)
+        z = float(stats.norm.ppf(p))
+        density = float(stats.norm.pdf(z))
+        variance = p * (1 - p) / (n * density**2) if density else np.inf
+        return z, variance
 
-    # Compute d-prime using probit (z-scores)
-    # d' = z(H) - z(FA)
-    # Need to handle edge cases where rates are 0 or 1
-    def safe_probit(p, n):
-        """Compute probit with adjustment for extreme values."""
-        # Apply 1/(2n) correction (Macmillan & Kaplan, 1985)
-        # This avoids infinite z-scores at p=0 or p=1
-        if p <= 0:
-            p = 0.5 / n
-        elif p >= 1:
-            p = (n - 0.5) / n
-        return stats.norm.ppf(p)
-
-    z_hit = safe_probit(hit_rate, n1)
-    z_fa = safe_probit(false_alarm_rate, n2)
-
-    d_prime = z_hit - z_fa
-
-    # Compute standard error using delta method
-    # Var(d') ≈ Var(z_H) + Var(z_FA)
-    # Var(z(p)) ≈ p(1-p) / [n * φ(z(p))^2] where φ is std normal pdf
-    def var_probit(p, n):
-        """Variance of probit-transformed proportion."""
-        # Use same 1/(2n) correction as safe_probit for consistency
-        if p <= 0:
-            p = 0.5 / n
-        elif p >= 1:
-            p = (n - 0.5) / n
-        z = stats.norm.ppf(p)
-        phi = stats.norm.pdf(z)
-        if phi < 1e-10:
-            return np.inf
-        return p * (1 - p) / (n * phi**2)
-
-    var_z_hit = var_probit(hit_rate, n1)
-    var_z_fa = var_probit(false_alarm_rate, n2)
-
-    se_d_prime = np.sqrt(var_z_hit + var_z_fa)
-
-    # Fisher's exact test
-    # Contingency table:
-    #           A    Not-A
-    # "A"       x1   n2-x2
-    # "Not-A"   n1-x1  x2
-    table = np.array([[x1, n2 - x2], [n1 - x1, x2]])
-    _, p_value = fisher_exact(table, alternative="greater")
-
+    z_hit, v_hit = probit(hit_count, a_trials)
+    z_false, v_false = probit(false_count, not_a_trials)
+    table = [
+        [hit_count, a_trials - hit_count],
+        [false_count, not_a_trials - false_count],
+    ]
+    _, p_value = stats.fisher_exact(table, alternative="greater")
     return ANotAResult(
-        d_prime=d_prime,
-        se_d_prime=se_d_prime,
-        p_value=p_value,
-        hit_rate=hit_rate,
-        false_alarm_rate=false_alarm_rate,
-        data={"x1": x1, "n1": n1, "x2": x2, "n2": n2},
+        d_prime=z_hit - z_false,
+        se_d_prime=sqrt(v_hit + v_false),
+        p_value=float(p_value),
+        hit_rate=hit_count / a_trials,
+        false_alarm_rate=false_count / not_a_trials,
+        data={"x1": hit_count, "n1": a_trials, "x2": false_count, "n2": not_a_trials},
     )

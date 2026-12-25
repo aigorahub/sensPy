@@ -6,7 +6,6 @@ result objects with methods for inference.
 """
 
 from dataclasses import dataclass, field
-from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -79,6 +78,10 @@ class DiscrimResult:
     _ci_d_prime: NDArray[np.floating] | None = field(default=None, repr=False)
     _ci_pc: NDArray[np.floating] | None = field(default=None, repr=False)
     _ci_pd: NDArray[np.floating] | None = field(default=None, repr=False)
+    double: bool = False
+    pd0: float | None = None
+    d_prime0: float | None = None
+    test: str = "difference"
 
     @property
     def coefficients(self) -> dict[str, dict[str, float]]:
@@ -126,50 +129,40 @@ class DiscrimResult:
         analysis: Clopper-Pearson for exact, profile likelihood for
         likelihood, Wilson for score, or Wald for wald statistic).
 
-        When ``level`` differs from the original, a Wald approximation
-        is computed instead. This is faster but may be less accurate,
-        especially for small samples or extreme proportions.
-
-        Examples
-        --------
-        >>> result.confint()
-        array([1.65..., 2.75...])
-        >>> result.confint(level=0.99)
-        array([1.45..., 2.95...])
+        A different level recomputes the interval with the original method.
         """
-        from scipy import stats
+        from senspy.discrim import discrim
 
         if level is None:
             level = self.conf_level
+        if not 0 < level < 1:
+            raise ValueError("level must be between 0 and 1")
 
-        # Use pre-computed CI if level matches and CI is available
-        use_precomputed = level == self.conf_level
-
-        if parameter == "d_prime":
-            if use_precomputed and self._ci_d_prime is not None:
-                return self._ci_d_prime.copy()
-            estimate, se = self.d_prime, self.se_d_prime
-            lower_bound = 0.0  # d-prime cannot be negative
-        elif parameter == "pc":
-            if use_precomputed and self._ci_pc is not None:
-                return self._ci_pc.copy()
-            estimate, se = self.pc, self.se_pc
-            lower_bound = self.method.p_guess
-        elif parameter == "pd":
-            if use_precomputed and self._ci_pd is not None:
-                return self._ci_pd.copy()
-            estimate, se = self.pd, self.se_pd
-            lower_bound = 0.0
-        else:
+        intervals = {"d_prime": self._ci_d_prime, "pc": self._ci_pc, "pd": self._ci_pd}
+        if parameter not in intervals:
             raise ValueError(f"Unknown parameter: {parameter}")
+        cached = intervals[parameter]
+        if cached is not None and level == self.conf_level:
+            return np.array(cached, dtype=np.float64, copy=True)
 
-        # Fall back to Wald CI if no pre-computed CI or different level
-        alpha = 1 - level
-        z = stats.norm.ppf(1 - alpha / 2)
-        lower = max(lower_bound, estimate - z * se)
-        upper = estimate + z * se
-
-        return np.array([lower, upper])
+        result = discrim(
+            self.correct,
+            self.total,
+            self.method,
+            test=self.test,
+            statistic=self.stat_type,
+            pd0=self.pd0,
+            d_prime0=self.d_prime0,
+            conf_level=level,
+            double=self.double,
+        )
+        interval = {
+            "d_prime": result._ci_d_prime,
+            "pc": result._ci_pc,
+            "pd": result._ci_pd,
+        }[parameter]
+        assert interval is not None
+        return np.array(interval, dtype=np.float64, copy=True)
 
     def summary(self) -> str:
         """Return a formatted summary of the results.
@@ -186,8 +179,13 @@ class DiscrimResult:
         ...
         """
         ci = self.confint()
+        if self.pd0 is not None:
+            null = f"pd = {self.pd0:g}"
+        else:
+            null = f"d-prime = {self.d_prime0 or 0.0:g}"
+        protocol = f"double {self.method.value}" if self.double else self.method.value
         lines = [
-            f"Discrimination Analysis ({self.method.value})",
+            f"Discrimination Analysis ({protocol})",
             "=" * 45,
             f"Data: {self.correct} correct out of {self.total} trials",
             "",
@@ -201,7 +199,7 @@ class DiscrimResult:
             f"{self.conf_level:.0%} Confidence Interval for d-prime:",
             f"  [{ci[0]:.4f}, {ci[1]:.4f}]",
             "",
-            f"Test of H0: d-prime = 0 ({self.stat_type.value} test)",
+            f"Test of H0: {null} ({self.stat_type.value} test)",
             f"  Statistic = {self.statistic:.4f}, p-value = {self.p_value:.4g}",
         ]
         return "\n".join(lines)
@@ -247,6 +245,7 @@ class RescaleResult:
     se_pc: float | NDArray[np.floating] | None = None
     se_pd: float | NDArray[np.floating] | None = None
     se_d_prime: float | NDArray[np.floating] | None = None
+    double: bool = False
 
     @property
     def coefficients(self) -> dict[str, float | NDArray[np.floating]]:
@@ -269,6 +268,6 @@ class RescaleResult:
     def __str__(self) -> str:
         """Return a brief string representation."""
         return (
-            f"RescaleResult(method={self.method.value!r}, "
+            f"RescaleResult(method={self.method.value!r}, double={self.double}, "
             f"pc={self.pc}, pd={self.pd}, d_prime={self.d_prime})"
         )

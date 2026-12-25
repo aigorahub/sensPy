@@ -36,11 +36,11 @@ sensPy supports all major discrimination protocols:
 Calculate the power of a discrimination test:
 
 ```python
-from senspy import discrim_power
+from senspy import dprime_power
 
-power = discrim_power(
-    d_prime=1.0,
-    n=100,
+power = dprime_power(
+    d_prime_a=1.0,
+    sample_size=100,
     method="triangle",
     alpha=0.05
 )
@@ -52,12 +52,12 @@ print(f"Power: {power:.3f}")
 Determine the required sample size:
 
 ```python
-from senspy import discrim_sample_size
+from senspy import dprime_sample_size
 
-n = discrim_sample_size(
-    d_prime=1.0,
+n = dprime_sample_size(
+    d_prime_a=1.0,
     method="triangle",
-    power=0.80,
+    target_power=0.80,
     alpha=0.05
 )
 print(f"Required N: {n}")
@@ -68,7 +68,7 @@ print(f"Required N: {n}")
 sensPy uses Plotly for interactive visualizations:
 
 ```python
-from senspy import plot_psychometric, plot_roc
+from senspy import plot_psychometric_comparison, plot_roc
 
 # Compare psychometric functions
 fig = plot_psychometric_comparison()

@@ -1,8 +1,17 @@
 # Generate golden test data from sensR for Python validation
-# Run with: Rscript generate_golden_data.R
+# Run with: R_LIBS_USER=/tmp/sensr-audit-rlib Rscript scripts/generate_golden_data.R
 
 library(sensR)
 library(jsonlite)
+
+sensr_path <- normalizePath(find.package("sensR"), mustWork = TRUE)
+sha_path <- file.path(dirname(sensr_path), "sensR.sha")
+sensr_sha <- readLines(sha_path, warn = FALSE)
+stopifnot(packageVersion("sensR") == "1.5.5",
+          length(sensr_sha) == 1L, grepl("^[0-9a-f]{40}$", sensr_sha))
+script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+script_path <- normalizePath(sub("^--file=", "", script_arg), mustWork = TRUE)
+output_path <- file.path(dirname(dirname(script_path)), "tests", "fixtures", "golden_sensr.json")
 
 cat("Generating golden data from sensR...\n")
 
@@ -65,6 +74,19 @@ for (method in methods) {
   cat(sprintf("  %s: done\n", method))
 }
 
+double_links_data <- list(psy_fun = list(), psy_inv = list(), psy_deriv = list())
+for (method in c("duotrio", "triangle", "twoAFC", "threeAFC", "tetrad")) {
+  name <- tolower(method)
+  family <- sensR:::getFamily(method, double = TRUE)
+  pc_values <- seq(get_pguess(method)^2 + 0.05, 0.95, by = 0.1)
+  double_links_data$psy_fun[[name]] <- list(
+    d_prime = d_prime_values, expected_pc = family$linkinv(d_prime_values))
+  double_links_data$psy_inv[[name]] <- list(
+    pc = pc_values, expected_d_prime = family$linkfun(pc_values))
+  double_links_data$psy_deriv[[name]] <- list(
+    d_prime = d_prime_values, expected_deriv = family$mu.eta(d_prime_values))
+}
+
 # =============================================================================
 # discrim() function
 # =============================================================================
@@ -100,6 +122,10 @@ for (i in seq_along(test_cases)) {
   res_score <- discrim(correct = tc$correct, total = tc$total,
                        method = tc$method, statistic = "score")
 
+  interval_values <- function(fit) {
+    tab <- fit$coefficients
+    list(pc = tab[1, 3:4], pd = tab[2, 3:4], d_prime = tab[3, 3:4])
+  }
   # Extract coefficients
   coef_exact <- res_exact$coefficients
 
@@ -123,6 +149,12 @@ for (i in seq_along(test_cases)) {
       pc = c(coef_exact[1, 3], coef_exact[1, 4]),
       pd = c(coef_exact[2, 3], coef_exact[2, 4]),
       d_prime = c(coef_exact[3, 3], coef_exact[3, 4])
+    ),
+    intervals_by_statistic = list(
+      exact = interval_values(res_exact),
+      wald = interval_values(res_wald),
+      likelihood = interval_values(res_likelihood),
+      score = interval_values(res_score)
     ),
     p_values = list(
       exact = res_exact$p.value,
@@ -708,6 +740,22 @@ dprime_tests_data$dprime_compare_simple <- list(
 )
 cat("  dprime_compare simple: done\n")
 
+twoac_power_case <- function(tol) {
+  fit <- twoACpwr(tau = 0.5, d.prime = 0.7, size = 50, tol = tol)
+  result <- list(
+    input = list(tau = 0.5, d_prime = 0.7, size = 50, tol = tol),
+    power = fit$power, actual_alpha = fit$actual.alpha, samples = fit$samples)
+  if (tol == 0) {
+    result$p <- unname(unlist(fit[c("p.1", "p.2", "p.3")]))
+  } else {
+    result$discarded <- fit$discarded
+    result$kept <- fit$kept
+  }
+  result
+}
+twoac_power_data <- list(exact_case = twoac_power_case(0),
+                         tolerance_case = twoac_power_case(1e-5))
+
 # =============================================================================
 # Save to JSON
 # =============================================================================
@@ -715,24 +763,24 @@ cat("  dprime_compare simple: done\n")
 output <- list(
   metadata = list(
     generated_by = "sensR",
-    sensR_version = as.character(packageVersion("sensR")),
-    R_version = R.version.string,
-    generated_at = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+    sensR_version = "1.5-5",
+    sensR_commit = sensr_sha
   ),
   links = links_data,
+  double_links = double_links_data,
   discrim = discrim_data,
   rescale = rescale_data,
   power = power_data,
   sample_size = sample_size_data,
   betabin = betabin_data,
+  twoac_power = twoac_power_data,
   twoac = twoac_data,
   samediff = samediff_data,
   dod = dod_data,
   dprime_tests = dprime_tests_data
 )
 
-output_path <- "golden_sensr.json"
-write_json(output, output_path, pretty = TRUE, auto_unbox = TRUE, digits = 10)
+write_json(output, output_path, pretty = TRUE, auto_unbox = TRUE, digits = 16, na = "null")
 
 cat(sprintf("\nGolden data written to: %s\n", output_path))
 cat("Done!\n")

@@ -1,134 +1,89 @@
-"""Tests for A-Not-A protocol."""
+"""Tests of A-not-A counts, boundary corrections, and sensR parity."""
 
 import numpy as np
 import pytest
+from scipy.stats import norm
 
-from senspy.anota import anota, ANotAResult
-
-
-class TestAnotA:
-    """Tests for anota function."""
-
-    def test_basic_anota(self):
-        """Test basic A-Not-A analysis."""
-        result = anota(x1=80, n1=100, x2=70, n2=100)
-
-        assert isinstance(result, ANotAResult)
-        assert result.d_prime > 0
-        assert result.se_d_prime > 0
-        assert 0 <= result.p_value <= 1
-        assert result.hit_rate == 0.8
-        assert result.false_alarm_rate == 0.3
-
-    def test_high_discrimination(self):
-        """Test with high discrimination (large d-prime)."""
-        result = anota(x1=95, n1=100, x2=95, n2=100)
-
-        assert result.d_prime > 2.0
-        assert result.p_value < 0.001
-
-    def test_low_discrimination(self):
-        """Test with low discrimination (small d-prime)."""
-        result = anota(x1=55, n1=100, x2=55, n2=100)
-
-        assert result.d_prime < 0.5
-        assert result.p_value > 0.01
-
-    def test_equal_hit_and_fa(self):
-        """Test when hit rate equals false alarm rate (d-prime near 0)."""
-        result = anota(x1=50, n1=100, x2=50, n2=100)
-
-        assert np.abs(result.d_prime) < 0.5
-        assert result.hit_rate == 0.5
-        assert result.false_alarm_rate == 0.5
-
-    def test_asymmetric_sample_sizes(self):
-        """Test with different sample sizes."""
-        result = anota(x1=40, n1=50, x2=70, n2=100)
-
-        assert isinstance(result, ANotAResult)
-        assert np.isfinite(result.d_prime)
-        assert np.isfinite(result.se_d_prime)
-
-    def test_data_attribute(self):
-        """Test that data is correctly stored."""
-        result = anota(x1=80, n1=100, x2=70, n2=100)
-
-        assert result.data["x1"] == 80
-        assert result.data["n1"] == 100
-        assert result.data["x2"] == 70
-        assert result.data["n2"] == 100
+from senspy.anota import ANotAResult, anota
 
 
-class TestAnotAValidation:
-    """Tests for input validation."""
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        (
+            (80, 100, 20, 100),
+            (1.68324246714583, 0.202057988444565, 3.37696184725688e-18),
+        ),
+        (
+            (70, 100, 60, 100),
+            (0.271053409572241, 0.182894523752546, 0.0909662074507204),
+        ),
+        ((20, 100, 80, 100), (-1.68324246714583, 0.202057988444565, 1.0)),
+        ((8, 15, 4, 12), (0.514379033202587, 0.495036268022895, 0.258944676268677)),
+        ((20, 30, 20, 30), (0.0, 0.334753023403552, 0.607673713218611)),
+    ],
+)
+def test_anota_matches_sensr_1_5_5(counts, expected):
+    """Reference data from sensR::AnotA on the fixed Stage 1 build."""
+    result = anota(*counts)
+    assert isinstance(result, ANotAResult)
+    assert result.d_prime == pytest.approx(expected[0], rel=1e-7, abs=1e-10)
+    assert result.se_d_prime == pytest.approx(expected[1], rel=2e-6)
+    assert result.p_value == pytest.approx(expected[2], rel=1e-12, abs=1e-30)
+    assert result.hit_rate == counts[0] / counts[1]
+    assert result.false_alarm_rate == counts[2] / counts[3]
+    assert result.data == dict(zip(("x1", "n1", "x2", "n2"), counts, strict=True))
 
-    def test_x1_exceeds_n1_raises(self):
-        """Test that x1 > n1 raises error."""
-        with pytest.raises(ValueError, match="x1 cannot exceed n1"):
-            anota(x1=101, n1=100, x2=70, n2=100)
 
-    def test_x2_exceeds_n2_raises(self):
-        """Test that x2 > n2 raises error."""
-        with pytest.raises(ValueError, match="x2 cannot exceed n2"):
-            anota(x1=80, n1=100, x2=101, n2=100)
-
-    def test_negative_values_raise(self):
-        """Test that negative values raise error."""
-        with pytest.raises(ValueError, match="positive integer"):
-            anota(x1=-1, n1=100, x2=70, n2=100)
-
-    def test_zero_values_raise(self):
-        """Test that zero values raise error."""
-        with pytest.raises(ValueError, match="positive integer"):
-            anota(x1=0, n1=100, x2=70, n2=100)
+def test_anota_aliases_and_migration():
+    positional = anota(80, 100, 20, 100)
+    assert anota(hits=80, n_a=100, false_alarms=20, n_not_a=100) == positional
+    assert anota(80, 100, false_alarms=100 - 80, n_not_a=100) == positional
+    with pytest.raises(ValueError, match="only one"):
+        anota(80, 100, 20, 100, false_alarms=20)
 
 
-class TestAnotAEdgeCases:
-    """Tests for edge cases."""
+@pytest.mark.parametrize(
+    ("counts", "message"),
+    [
+        ((101, 100, 10, 100), "x1 cannot exceed n1"),
+        ((80, 100, 101, 100), "x2 cannot exceed n2"),
+        ((-1, 100, 10, 100), "nonnegative integer"),
+        ((0, 0, 10, 100), "positive integers"),
+        ((True, 100, 10, 100), "integer"),
+        ((0.1, 100, 10, 100), "integer"),
+        ((np.nan, 100, 10, 100), "integer"),
+    ],
+)
+def test_anota_bad_counts(counts, message):
+    with pytest.raises(ValueError, match=message):
+        anota(*counts)
 
-    def test_perfect_hit_rate(self):
-        """Test perfect hit rate (x1 = n1)."""
-        result = anota(x1=100, n1=100, x2=70, n2=100)
 
-        assert result.hit_rate == 1.0
-        assert result.d_prime > 2.0
-        assert np.isfinite(result.d_prime)
+def test_whole_real_counts_and_invalid_adjustment():
+    assert anota(80.0, 100.0, 20.0, 100.0) == anota(80, 100, 20, 100)
+    with pytest.raises(ValueError, match="adjustment"):
+        anota(8, 10, 2, 10, adjustment="invalid")
 
-    def test_perfect_correct_rejection(self):
-        """Test perfect correct rejection rate (x2 = n2)."""
-        result = anota(x1=80, n1=100, x2=100, n2=100)
 
-        assert result.false_alarm_rate == 0.0
-        assert result.d_prime > 2.0
-        assert np.isfinite(result.d_prime)
+@pytest.mark.parametrize("adjustment", ["macmillan", "hautus"])
+def test_perfect_counts_are_corrected_symmetrically(adjustment):
+    positive = anota(100, 100, 0, 100, adjustment=adjustment)
+    negative = anota(0, 100, 100, 100, adjustment=adjustment)
+    assert positive.hit_rate == 1 and positive.false_alarm_rate == 0
+    assert np.isfinite(positive.d_prime) and positive.d_prime > 4
+    assert negative.d_prime == pytest.approx(-positive.d_prime)
+    assert negative.se_d_prime == pytest.approx(positive.se_d_prime)
+    assert np.isfinite(anota(0, 100, 0, 100, adjustment=adjustment).se_d_prime)
 
-    def test_perfect_discrimination(self):
-        """Test perfect discrimination (x1=n1 and x2=n2)."""
-        result = anota(x1=100, n1=100, x2=100, n2=100)
 
-        assert result.hit_rate == 1.0
-        assert result.false_alarm_rate == 0.0
-        assert result.d_prime > 4.0
-        assert np.isfinite(result.d_prime)
+def test_anota_no_adjustment_keeps_endpoint_probits():
+    assert anota(10, 10, 0, 10, adjustment="none").d_prime == np.inf
+    assert anota(0, 10, 10, 10, adjustment="none").d_prime == -np.inf
+    assert np.isnan(anota(0, 10, 0, 10, adjustment="none").d_prime)
 
-    def test_near_perfect_discrimination(self):
-        """Test near-perfect hit and correct rejection rates."""
-        result = anota(x1=99, n1=100, x2=99, n2=100)
 
-        assert result.d_prime > 3.0
-        assert np.isfinite(result.se_d_prime)
-
-    def test_small_sample(self):
-        """Test with small sample sizes."""
-        result = anota(x1=8, n1=10, x2=7, n2=10)
-
-        assert np.isfinite(result.d_prime)
-        assert np.isfinite(result.p_value)
-
-    def test_float_integer_inputs(self):
-        """Test that float integers are accepted."""
-        result = anota(x1=80.0, n1=100.0, x2=70.0, n2=100.0)
-
-        assert isinstance(result, ANotAResult)
-        assert result.data["x1"] == 80
+def test_anota_hautus_updates_interior_rates():
+    observed = anota(8, 10, 2, 10, adjustment="hautus")
+    assert observed.d_prime == pytest.approx(norm.ppf(8.5 / 11) - norm.ppf(2.5 / 11))
+    assert observed.hit_rate == 0.8 and observed.false_alarm_rate == 0.2

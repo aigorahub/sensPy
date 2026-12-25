@@ -38,3 +38,7 @@ poster/print_artifacts/.libreoffice-font-home/
 poster/print_artifacts/.libreoffice-user/
 poster/print_artifacts/*.pdf
 poster/print_artifacts/*_tmp-*.png
+
+# Local agent state
+.claude/settings.local.json
+.elves-session.json

@@ -12,6 +12,8 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy import stats
 
+from senspy.utils.transforms import pd_to_pc
+
 
 def delimit(
     x: ArrayLike,
@@ -65,12 +67,12 @@ def delimit(
     if upper is not None:
         result = np.minimum(result, upper)
 
-    return result
+    return np.asarray(result, dtype=np.float64)
 
 
 def normal_pvalue(
     statistic: ArrayLike,
-    alternative: Literal["two.sided", "greater", "less"] = "two.sided",
+    alternative: str = "two.sided",
 ) -> NDArray[np.floating]:
     """Compute p-value for a standard normal test statistic.
 
@@ -114,7 +116,7 @@ def normal_pvalue(
             "Must be 'two.sided', 'greater', or 'less'."
         )
 
-    return p_value
+    return np.asarray(p_value, dtype=np.float64)
 
 
 def find_critical(
@@ -122,7 +124,7 @@ def find_critical(
     alpha: float = 0.05,
     p0: float = 0.5,
     pd0: float = 0.0,
-    test: Literal["difference", "similarity"] = "difference",
+    test: str = "difference",
 ) -> int:
     """Find the critical value for a one-tailed binomial test.
 
@@ -163,37 +165,38 @@ def find_critical(
         raise ValueError("sample_size must be a positive integer")
     if not 0 < alpha < 1:
         raise ValueError("alpha must be between 0 and 1 (exclusive)")
-    if not 0 < p0 < 1:
-        raise ValueError("p0 must be between 0 and 1 (exclusive)")
+    if not 0 <= p0 < 1:
+        raise ValueError("p0 must be in [0, 1)")
     if not 0 <= pd0 <= 1:
         raise ValueError("pd0 must be between 0 and 1 (inclusive)")
 
     sample_size = int(sample_size)
 
     # Compute pc (proportion correct) under H0
-    pc = pd0 + p0 * (1 - pd0)
+    pc = float(pd_to_pc(pd0, p0).item())
 
-    if test == "difference":
-        # Find smallest x such that P(X >= x) <= alpha
-        # This is equivalent to finding x where P(X <= x-1) >= 1-alpha
-        for x in range(sample_size + 2):
-            p_upper = 1 - stats.binom.cdf(x - 1, sample_size, pc)
-            if p_upper <= alpha:
-                return x
-        return sample_size + 1  # No rejection possible
+    return int(binomial_cutoffs(np.array([sample_size]), alpha, pc, test)[0])
 
-    elif test == "similarity":
-        # Find largest x such that P(X <= x) <= alpha
-        for x in range(sample_size, -2, -1):
-            p_lower = stats.binom.cdf(x, sample_size, pc)
-            if p_lower <= alpha:
-                return x
-        return -1  # No rejection possible
 
-    else:
-        raise ValueError(
-            f"Unknown test: {test!r}. Must be 'difference' or 'similarity'."
-        )
+def binomial_cutoffs(
+    sizes: NDArray[np.int64], alpha: float, probability: float, test: str
+) -> NDArray[np.int64]:
+    """Bisect the inclusive binomial tails for one or more sample sizes."""
+    if test not in {"difference", "similarity"}:
+        raise ValueError(f"Unknown test: {test!r}")
+    lower = np.full_like(sizes, -1)
+    upper = sizes + 1
+    active = upper - lower > 1
+    while np.any(active):
+        middle = lower + (upper - lower) // 2
+        if test == "difference":
+            on_lower_side = stats.binom.sf(middle - 1, sizes, probability) > alpha
+        else:
+            on_lower_side = stats.binom.cdf(middle, sizes, probability) <= alpha
+        lower = np.where(active & on_lower_side, middle, lower)
+        upper = np.where(active & ~on_lower_side, middle, upper)
+        active = upper - lower > 1
+    return upper if test == "difference" else lower
 
 
 def test_critical(
@@ -229,15 +232,15 @@ def test_critical(
     """
     if test in ("difference", "greater"):
         # xcr is critical if P(X >= xcr) <= alpha and P(X >= xcr-1) > alpha
-        p_at_xcr = 1 - stats.binom.cdf(xcr - 1, sample_size, p_correct)
-        p_at_xcr_minus_1 = 1 - stats.binom.cdf(xcr - 2, sample_size, p_correct)
-        return p_at_xcr <= alpha < p_at_xcr_minus_1
+        p_at_xcr = stats.binom.sf(xcr - 1, sample_size, p_correct)
+        p_at_xcr_minus_1 = stats.binom.sf(xcr - 2, sample_size, p_correct)
+        return bool(p_at_xcr <= alpha < p_at_xcr_minus_1)
 
     elif test in ("similarity", "less"):
         # xcr is critical if P(X <= xcr) <= alpha and P(X <= xcr+1) > alpha
         p_at_xcr = stats.binom.cdf(xcr, sample_size, p_correct)
         p_at_xcr_plus_1 = stats.binom.cdf(xcr + 1, sample_size, p_correct)
-        return p_at_xcr <= alpha < p_at_xcr_plus_1
+        return bool(p_at_xcr <= alpha < p_at_xcr_plus_1)
 
     else:
         raise ValueError(f"Unknown test: {test!r}")

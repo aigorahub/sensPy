@@ -6,12 +6,14 @@ or a paired preference test with a "no-preference" option.
 Data format: (count_A, count_no_preference, count_B)
 """
 
+import math
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from numbers import Real
 
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy import interpolate, optimize, stats
+from scipy import optimize, special, stats
 
 from senspy.utils import normal_pvalue
 
@@ -61,12 +63,12 @@ class TwoACResult:
     @property
     def tau(self) -> float:
         """Threshold parameter estimate."""
-        return self.coefficients[0, 0]
+        return float(self.coefficients[0, 0])
 
     @property
     def d_prime(self) -> float:
         """D-prime estimate."""
-        return self.coefficients[1, 0]
+        return float(self.coefficients[1, 0])
 
     @property
     def se_tau(self) -> float | None:
@@ -98,23 +100,31 @@ class TwoACResult:
             lines.append("")
             stat_name = "likelihood root" if self.statistic == "likelihood" else "Wald"
             lines.append(
-                f"Two-sided {self.conf_level * 100:.1f}% confidence interval for d-prime "
+                f"Two-sided {self.conf_level * 100:.1f}% confidence interval "
+                "for d-prime "
                 f"based on the {stat_name} statistic:"
             )
-            lines.append(f"  Lower: {self.confint[0]:.4f}  Upper: {self.confint[1]:.4f}")
+            lines.append(
+                f"  Lower: {self.confint[0]:.4f}  Upper: {self.confint[1]:.4f}"
+            )
 
         # Significance test
         if self.stat_value is not None and self.p_value is not None:
             lines.append("")
             lines.append("Significance test:")
             stat_name = "Likelihood root" if self.statistic == "likelihood" else "Wald"
-            lines.append(f"  {stat_name} statistic = {self.stat_value:.4f}, p-value = {self.p_value:.4g}")
+            lines.append(
+                f"  {stat_name} statistic = {self.stat_value:.4f}, "
+                f"p-value = {self.p_value:.4g}"
+            )
             alt_text = {
                 "two.sided": "different from",
                 "less": "less than",
                 "greater": "greater than",
             }[self.alternative]
-            lines.append(f"  Alternative hypothesis: d-prime is {alt_text} {self.d_prime_0}")
+            lines.append(
+                f"  Alternative hypothesis: d-prime is {alt_text} {self.d_prime_0}"
+            )
 
         return "\n".join(lines)
 
@@ -136,15 +146,81 @@ def _nll_2ac(tau: float, d_prime: float, data: np.ndarray) -> float:
     float
         Negative log-likelihood.
     """
-    sqrt2 = np.sqrt(2)
-    p1 = stats.norm.cdf(-tau, loc=d_prime, scale=sqrt2)
-    p12 = stats.norm.cdf(tau, loc=d_prime, scale=sqrt2)
-    prob = np.array([p1, p12 - p1, 1 - p12])
+    if tau < 0:
+        return np.inf
+    observed = data > 0
+    return float(-np.dot(data[observed], _log_prob_2ac(tau, d_prime)[observed]))
 
-    # Avoid log(0)
-    prob = np.maximum(prob, 1e-300)
 
-    return -np.sum(data * np.log(prob))
+def _log_prob_2ac(tau: float, d_prime: float) -> np.ndarray:
+    lower = (-tau - d_prime) / np.sqrt(2)
+    upper = (tau - d_prime) / np.sqrt(2)
+    log_left = special.log_ndtr(lower)
+    log_right = special.log_ndtr(-upper)
+    if lower >= 0:
+        big, small = special.log_ndtr(-lower), log_right
+    else:
+        big, small = special.log_ndtr(upper), log_left
+    log_mid = -np.inf if small == big else big + np.log(-np.expm1(small - big))
+    return np.array([log_left, log_mid, log_right])
+
+
+def _profile_nll_2ac(data: np.ndarray, d_prime: float) -> float:
+    if data[1] == 0:
+        return _nll_2ac(0, d_prime, data)
+    if data[0] == 0 and data[2] == 0:
+        return 0.0
+    fit = optimize.minimize_scalar(
+        lambda tau: _nll_2ac(tau, d_prime, data),
+        bounds=(0, max(10, abs(d_prime) + 8)),
+        method="bounded",
+        options={"xatol": 1e-13},
+    )
+    return float(fit.fun)
+
+
+def _binomial_deviance_part(
+    count: float, expected: float, residual: float, total: float, log_prob: float
+) -> float:
+    if count == 0.0:
+        return expected
+    if abs(residual) < 1e-3 * expected:
+        t = residual / expected
+        # Expansion of (1 + t) * log1p(t) - t about zero.
+        return residual * t * (
+            1 / 2 - t * (1 / 6 - t * (1 / 12 - t * (1 / 20 - t / 30)))
+        )
+    return count * (math.log(count / total) - log_prob) - residual
+
+
+def _zero_middle_deviance(data: np.ndarray, d_prime: float) -> tuple[float, float]:
+    """Return the binomial deviance and signed right-count residual at tau=0."""
+    left, right = float(data[0]), float(data[2])
+    total = left + right
+    z = d_prime / math.sqrt(2)
+    log_left = float(special.log_ndtr(-z))
+    log_right = float(special.log_ndtr(z))
+    if abs(d_prime) < 0.5:
+        # Separate the small shift from one half before computing the residual.
+        shift = (total / 2) * math.erf(d_prime / 2)
+        expected_left, expected_right = total / 2 - shift, total / 2 + shift
+        residual = (right - left) / 2 - shift
+    else:
+        tail = float(special.ndtr(-abs(z)))
+        small = total * tail if tail else math.exp(
+            math.log(total) + min(log_left, log_right)
+        )
+        if d_prime > 0:
+            expected_left, expected_right = small, total - small
+            residual = small - left
+        else:
+            expected_left, expected_right = total - small, small
+            residual = right - small
+    deviance = 2 * (
+        _binomial_deviance_part(left, expected_left, -residual, total, log_left)
+        + _binomial_deviance_part(right, expected_right, residual, total, log_right)
+    )
+    return max(0.0, deviance), residual
 
 
 def _estimate_2ac(data: np.ndarray, compute_vcov: bool = True) -> dict:
@@ -216,17 +292,16 @@ def _estimate_2ac(data: np.ndarray, compute_vcov: bool = True) -> dict:
     return result
 
 
-def _compute_hessian_2ac(tau: float, d_prime: float, data: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+def _compute_hessian_2ac(
+    tau: float, d_prime: float, data: np.ndarray, eps: float = 1e-5
+) -> np.ndarray:
     """Compute Hessian of negative log-likelihood numerically.
 
     Uses central differences with bounds checking to ensure tau remains positive
     during finite difference steps.
     """
-    # Ensure eps is small enough that tau - eps remains positive
-    # Use one-sided differences if tau is too small
-    tau_eps = min(eps, tau / 2) if tau > 2 * eps else tau / 2
-    if tau_eps < 1e-10:
-        raise ValueError("tau too small for stable Hessian computation")
+    # The diagonal stencil reaches two steps from the estimate.
+    tau_eps = min(eps, tau / 16)
 
     def nll(params):
         # Ensure tau stays positive
@@ -264,10 +339,14 @@ def _compute_hessian_2ac(tau: float, d_prime: float, data: np.ndarray, eps: floa
             nll_mm = nll(x_mm)
 
             # Check for invalid values
-            if any(np.isinf([nll_pp, nll_pm, nll_mp, nll_mm])):
-                raise ValueError("Hessian computation encountered invalid likelihood values")
+            if not np.all(np.isfinite([nll_pp, nll_pm, nll_mp, nll_mm])):
+                raise ValueError(
+                    "Hessian computation encountered invalid likelihood values"
+                )
 
-            hess[i, j] = (nll_pp - nll_pm - nll_mp + nll_mm) / (4 * eps_vec[i] * eps_vec[j])
+            hess[i, j] = (nll_pp - nll_pm - nll_mp + nll_mm) / (
+                4 * eps_vec[i] * eps_vec[j]
+            )
             hess[j, i] = hess[i, j]
 
     return hess
@@ -287,37 +366,37 @@ def _lr_test_2ac(
     """
     x = data.astype(float)
 
-    # Get MLE d-prime
-    est = _estimate_2ac(data, compute_vcov=False)
-    d_prime_hat = est["coefficients"][1, 0]
-    log_lik_max = est["log_likelihood"]
-
-    # Compute log-likelihood under null (d' = d_prime_0)
-    # Need to optimize over tau
-    def nll_tau(tau):
-        return _nll_2ac(tau, d_prime_0, x)
-
-    # Handle special cases based on data pattern
-    if x[1] == 0 and x[0] > 0 and x[2] > 0:
-        # Case 6: x2 = 0, optimize tau
-        result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-        nll_0 = result.fun
+    if d_prime_0 == 0.0:
+        left, right = float(x[0]), float(x[2])
+        outer = left + right
+        lroot = 0.0
+        if outer > 0:
+            t = (right - left) / outer
+            if abs(t) < 1e-3:
+                # Stable series for opposing likelihood terms near a tie.
+                t2 = t * t
+                lr = outer * t2 * (1 + t2 * (
+                    1 / 6 + t2 * (1 / 15 + t2 * (1 / 28 + t2 / 45))
+                ))
+            else:
+                lr = 2 * max(0.0, sum(
+                    count * math.log(2 * (count / outer))
+                    for count in (left, right) if count > 0
+                ))
+            lroot = math.copysign(math.sqrt(lr), t)
     elif x[1] == 0:
-        # Cases 1, 3 with x2 = 0
-        nll_0 = nll_tau(0)
-    elif x[0] == 0 and x[2] == 0:
-        # Case 2: x1 = x3 = 0, x2 > 0
-        nll_0 = 0  # Perfect fit under null
+        lr, residual = _zero_middle_deviance(x, d_prime_0)
+        lroot = math.copysign(math.sqrt(lr), residual)
     else:
-        # General case: optimize tau
-        result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-        nll_0 = result.fun
-
-    # Signed likelihood root statistic
-    lr_stat = 2 * (log_lik_max + nll_0)
-    if lr_stat < 0:
-        lr_stat = 0  # Numerical precision issue
-    lroot = np.sign(d_prime_hat - d_prime_0) * np.sqrt(lr_stat)
+        est = _estimate_2ac(data, compute_vcov=False)
+        d_prime_hat = est["coefficients"][1, 0]
+        nll_0 = _profile_nll_2ac(x, d_prime_0)
+        lr = 2 * (est["log_likelihood"] + nll_0)
+        if np.isnan(lr):
+            raise ValueError("2-AC likelihood ratio is undefined")
+        lroot = 0.0 if lr <= 0 else float(
+            np.sign(d_prime_hat - d_prime_0) * np.sqrt(lr)
+        )
 
     # P-value based on alternative
     if alternative == "greater":
@@ -371,57 +450,40 @@ def _profile_confint_2ac(
     np.ndarray
         Confidence interval [lower, upper].
     """
-    # Determine search range using SE if available
-    if se_d_prime is not None and np.isfinite(se_d_prime) and se_d_prime > 0:
-        d_range = [d_prime_hat - 4 * se_d_prime, d_prime_hat + 4 * se_d_prime]
-    else:
-        # Default range
-        d_range = [d_prime_hat - 3, d_prime_hat + 3]
-
-    # Profile likelihood
-    d_seq = np.linspace(d_range[0], d_range[1], n_steps)
-    nll_profile = np.zeros(n_steps)
-
-    for i, d in enumerate(d_seq):
-        # Optimize tau for each d-prime
-        def nll_tau(tau, d_val=d):
-            return _nll_2ac(tau, d_val, data)
-
-        result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-        nll_profile[i] = result.fun
-
-    # Signed likelihood root statistic
-    lroot = np.sign(d_prime_hat - d_seq) * np.sqrt(np.maximum(0, 2 * (log_lik_max + nll_profile)))
-
-    # Find CI by interpolation
-    # Sort by lroot for interpolation (lroot should be monotonically decreasing with d_seq)
-    try:
-        # Sort by lroot value
-        idx = np.argsort(lroot)
-        lroot_sorted = lroot[idx]
-        d_sorted = d_seq[idx]
-
-        # Cutoff values for the CI
-        alpha = (1 - level) / 2
-        lower_cutoff = stats.norm.ppf(alpha)  # negative value
-        upper_cutoff = stats.norm.ppf(1 - alpha)  # positive value
-
-        # Interpolate: given lroot value, find d_prime
-        spline = interpolate.interp1d(lroot_sorted, d_sorted, kind="linear", fill_value="extrapolate")
-
-        # Lower bound: where lroot = lower_cutoff (negative, so smaller d_prime)
-        # Upper bound: where lroot = upper_cutoff (positive, so larger d_prime)
-        lower = float(spline(lower_cutoff))
-        upper = float(spline(upper_cutoff))
-
-        # Ensure lower < upper
-        if lower > upper:
-            lower, upper = upper, lower
-
-        return np.array([lower, upper])
-    except (ValueError, RuntimeError, IndexError) as e:
-        warnings.warn(f"Profile CI interpolation failed: {e}")
+    if not np.isfinite(d_prime_hat):
         return np.array([np.nan, np.nan])
+    cutoff = float(stats.chi2.ppf(level, 1))
+    zero_middle = data[1] == 0
+
+    def objective(d_prime: float) -> float:
+        if zero_middle:
+            return _zero_middle_deviance(data, d_prime)[0] - cutoff
+        return 2 * (log_lik_max + _profile_nll_2ac(data, d_prime)) - cutoff
+
+    xtol = np.finfo(float).tiny if zero_middle else 2e-12
+    initial_step = se_d_prime if se_d_prime is not None and se_d_prime > 0 else 1.0
+    if zero_middle:
+        # The smaller bin gives the scale for bracketing a narrow interval.
+        smaller_count = float(min(data[0], data[2]))
+        initial_step = max(1.0 / math.sqrt(smaller_count), math.ulp(d_prime_hat))
+    if not np.isfinite(initial_step):
+        initial_step = 1.0
+    limits = []
+    for side in (-1, 1):
+        step = initial_step
+        for _ in range(max(1, min(n_steps, 16))):
+            end = d_prime_hat + side * step
+            if objective(end) >= 0:
+                lo, hi = sorted((d_prime_hat, end))
+                limits.append(float(optimize.brentq(objective, lo, hi, xtol=xtol)))
+                break
+            step *= 2
+        else:
+            warnings.warn(
+                "Could not bracket a 2-AC profile interval endpoint", stacklevel=2
+            )
+            limits.append(np.nan)
+    return np.asarray(limits)
 
 
 def twoac(
@@ -455,6 +517,7 @@ def twoac(
     -------
     TwoACResult
         Result object with estimates, confidence intervals, and test results.
+        The likelihood interval is computed even when covariance is unavailable.
 
     Examples
     --------
@@ -469,21 +532,30 @@ def twoac(
     """
     # Validate inputs
     data = np.asarray(data, dtype=float)
-    if len(data) != 3:
+    if data.shape != (3,):
         raise ValueError("'data' must be a vector of length 3")
-    if not np.allclose(np.round(data), data):
-        raise ValueError("'data' must contain integer values")
+    if not np.all(np.isfinite(data)) or np.any(np.abs(data - np.round(data)) > 1e-8):
+        raise ValueError("'data' must contain finite integer values")
     if np.any(data < 0):
         raise ValueError("'data' must contain non-negative values")
-
-    data = np.round(data).astype(int)
+    data = np.round(data)
+    with np.errstate(over="ignore"):
+        total = np.sum(data)
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError("'data' must have a finite positive total")
+    if not isinstance(d_prime_0, Real) or not math.isfinite(d_prime_0):
+        raise ValueError("'d_prime_0' must be a finite scalar")
 
     statistic = statistic.lower()
     if statistic not in ("likelihood", "wald"):
         raise ValueError("'statistic' must be 'likelihood' or 'wald'")
 
     alternative = alternative.lower().replace("-", ".").replace("_", ".")
-    if alternative not in ("two.sided", "less", "greater"):
+    if (
+        alternative != "two.sided"
+        and alternative != "less"
+        and alternative != "greater"
+    ):
         raise ValueError("'alternative' must be 'two.sided', 'less', or 'greater'")
 
     if not 0 < conf_level < 1:
@@ -515,15 +587,14 @@ def twoac(
         wald_stat = (d_prime - d_prime_0) / se_d_prime
         result.stat_value = wald_stat
         p_val = normal_pvalue(wald_stat, alternative)
-        result.p_value = float(p_val) if np.ndim(p_val) == 0 else float(p_val[0])
+        result.p_value = float(p_val.item())
 
     # Compute confidence interval
-    if est["vcov"] is not None:
-        if statistic == "wald":
-            result.confint = _wald_confint_2ac(d_prime, se_d_prime, conf_level)
-        else:  # likelihood
-            result.confint = _profile_confint_2ac(
-                data, est["log_likelihood"], d_prime, se_d_prime, conf_level
-            )
+    if statistic == "likelihood":
+        result.confint = _profile_confint_2ac(
+            data, est["log_likelihood"], d_prime, se_d_prime, conf_level
+        )
+    elif est["vcov"] is not None:
+        result.confint = _wald_confint_2ac(d_prime, se_d_prime, conf_level)
 
     return result

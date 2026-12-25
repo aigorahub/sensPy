@@ -7,11 +7,13 @@ Corresponds to sensR's power.R, newPower.R, and sample.size.R.
 """
 
 import numpy as np
-from scipy import stats
+from numpy.typing import NDArray
+from scipy import special, stats
 
 from senspy.core.types import Protocol, parse_protocol
 from senspy.links import psy_fun
-from senspy.utils import pd_to_pc, find_critical, delimit
+from senspy.utils import find_critical, pd_to_pc
+from senspy.utils.stats import binomial_cutoffs
 
 
 def _normalize_statistic(statistic: str, valid_options: set[str]) -> str:
@@ -74,7 +76,9 @@ def _normal_power(
             return 1.0 if pc_a < pc_0 else 0.0
 
     if test == "difference":
-        lam = (stats.norm.ppf(1 - alpha) * sigma_0 + sample_size * (pc_0 - pc_a)) / sigma_a
+        lam = (
+            stats.norm.ppf(1 - alpha) * sigma_0 + sample_size * (pc_0 - pc_a)
+        ) / sigma_a
         if continuity:
             lam = lam + 0.5 / sigma_a
         power = stats.norm.sf(lam)
@@ -128,15 +132,9 @@ def _exact_power(
         test=test,
     )
 
-    # Compute power from critical value
     if test == "difference":
-        crit = delimit(crit, lower=1, upper=sample_size + 1)[0]
-        power = 1 - stats.binom.cdf(crit - 1, sample_size, pc_a)
-    else:  # similarity
-        crit = delimit(crit, lower=0, upper=sample_size)[0]
-        power = stats.binom.cdf(crit, sample_size, pc_a)
-
-    return float(power)
+        return float(stats.binom.sf(crit - 1, sample_size, pc_a))
+    return float(stats.binom.cdf(crit, sample_size, pc_a))
 
 
 def discrim_power(
@@ -219,9 +217,7 @@ def discrim_power(
         raise ValueError("'pd_a' must be <= 'pd_0' for similarity tests")
 
     # Validate statistic
-    statistic = _normalize_statistic(
-        statistic, {"exact", "normal", "cont_normal"}
-    )
+    statistic = _normalize_statistic(statistic, {"exact", "normal", "cont_normal"})
 
     # Compute power
     if statistic == "normal":
@@ -348,6 +344,10 @@ def _normal_sample_size(
     int
         Required sample size.
     """
+    if target_power <= 0.5 or alpha >= 0.5:
+        raise ValueError(
+            "Normal sample size requires target_power > 0.5 and alpha < 0.5"
+        )
     pc_0 = pd_to_pc(pd_0, p_guess)[0]
     pc_a = pd_to_pc(pd_a, p_guess)[0]
 
@@ -359,10 +359,9 @@ def _normal_sample_size(
     # Solve quadratic for n
     # Power equation: Phi((z_alpha * sigma_0 + n * (pc_0 - pc_a)) / sigma_a) = 1 - beta
     a = pc_0 - pc_a
-    b = (
-        stats.norm.ppf(1 - alpha) * np.sqrt(pc_0 * (1 - pc_0))
-        - stats.norm.ppf(1 - target_power) * np.sqrt(pc_a * (1 - pc_a))
-    )
+    b = stats.norm.ppf(1 - alpha) * np.sqrt(pc_0 * (1 - pc_0)) - stats.norm.ppf(
+        1 - target_power
+    ) * np.sqrt(pc_a * (1 - pc_a))
     c = 0.5 if continuity else 0.0
 
     # Solve ax^2 + bx + c = 0 for x = sqrt(n)
@@ -407,45 +406,59 @@ def _exact_sample_size(
     int
         Required sample size.
     """
-    # Get initial estimate from normal approximation
-    n_approx = _normal_sample_size(
-        pd_a, pd_0, target_power, alpha, p_guess, test, continuity=True
+    pc_a = float(pd_to_pc(pd_a, p_guess)[0])
+    pc_0 = float(pd_to_pc(pd_0, p_guess)[0])
+    gap = abs(pc_a - pc_0)
+    if gap == 0:
+        raise ValueError(
+            "Null and alternative probabilities coincide at floating-point precision"
+        )
+
+    # A test is a Bernoulli statistic. By data processing its KL
+    # divergence cannot exceed n times the divergence per trial.
+    divergence = float(
+        special.rel_entr(pc_a, pc_0) + special.rel_entr(1 - pc_a, 1 - pc_0)
     )
-    # Set search bounds around the approximation
-    n_lower = max(1, n_approx - 10)
-    n_upper = n_approx + 20
+    n_lower = 1
+    if target_power > alpha and divergence > 0:
+        needed = special.rel_entr(target_power, alpha) + special.rel_entr(
+            1 - target_power, 1 - alpha
+        )
+        n_lower = max(1, int(np.floor(needed / divergence)))
 
-    # Check bounds
-    lower_power = _exact_power(pd_a, pd_0, n_lower, alpha, p_guess, test)
-    upper_power = _exact_power(pd_a, pd_0, n_upper, alpha, p_guess, test)
+    # A test with cutoff at the midpoint of the two probabilities
+    # has both error rates bounded by exp(-n * gap**2 / 2).
+    n_upper = (
+        int(np.ceil(2 * max(-np.log(alpha), -np.log1p(-target_power)) / gap**2)) + 1
+    )
+    if n_upper >= np.iinfo(np.int64).max:
+        raise ValueError("Exact sample size exceeds the supported integer range")
 
-    # Expand bounds if needed
-    while lower_power >= target_power and n_lower > 1:
-        n_lower = max(1, n_lower - 10)
-        lower_power = _exact_power(pd_a, pd_0, n_lower, alpha, p_guess, test)
+    block_size = 2048
 
-    while upper_power <= target_power:
-        n_upper = n_upper + 20
-        upper_power = _exact_power(pd_a, pd_0, n_upper, alpha, p_guess, test)
-        if n_upper > 100000:
-            raise ValueError(
-                "Sample size > 100000; use 'normal' or 'cont.normal' statistic"
-            )
+    def powers(sizes: NDArray[np.int64]) -> NDArray[np.float64]:
+        thresholds = binomial_cutoffs(sizes, alpha, pc_0, test)
+        if test == "difference":
+            return np.asarray(stats.binom.sf(thresholds - 1, sizes, pc_a))
+        return np.asarray(stats.binom.cdf(thresholds, sizes, pc_a))
 
-    if not stable:
-        # Find first n where power > target
-        for n in range(n_lower, n_upper + 1):
-            power = _exact_power(pd_a, pd_0, n, alpha, p_guess, test)
-            if power > target_power:
-                return n
-    else:
-        # Find stable n: step down from upper until power < target
-        for n in range(n_upper, n_lower - 1, -1):
-            power = _exact_power(pd_a, pd_0, n, alpha, p_guess, test)
-            if power < target_power:
-                return n + 1
+    if stable:
+        for high in range(n_upper, n_lower - 1, -block_size):
+            low = max(n_lower, high - block_size + 1)
+            sizes = np.arange(low, high + 1, dtype=np.int64)
+            below = sizes[powers(sizes) < target_power]
+            if below.size:
+                return int(below[-1]) + 1
+        return n_lower
 
-    return n_upper
+    for low in range(n_lower, n_upper + 1, block_size):
+        sizes = np.arange(low, min(n_upper + 1, low + block_size), dtype=np.int64)
+        qualifying = sizes[powers(sizes) >= target_power]
+        if qualifying.size:
+            return int(qualifying[0])
+    raise RuntimeError(
+        "No exact sample size qualified within the certified search range"
+    )
 
 
 def discrim_sample_size(

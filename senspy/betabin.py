@@ -5,15 +5,17 @@ beta-binomial model for replicated discrimination tests with overdispersion.
 """
 
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 from scipy import optimize, special, stats
 
+from senspy.core.base import RescaleResult
 from senspy.core.types import Protocol, parse_protocol
 from senspy.links import get_link
-from senspy.utils import rescale
+from senspy.utils import pc_to_pd, rescale
 
 
 @dataclass
@@ -58,6 +60,7 @@ class BetaBinomialResult:
     message: str
     n_iter: int
     _p_guess: float = field(repr=False)
+    double: bool = False
 
     @property
     def mu(self) -> float:
@@ -73,8 +76,9 @@ class BetaBinomialResult:
         """Standard errors of mu and gamma."""
         if self.vcov is None:
             return None
-        se_vals = np.sqrt(np.diag(self.vcov))
-        return {"mu": se_vals[0], "gamma": se_vals[1]}
+        variance = np.diag(self.vcov)
+        se_vals = np.sqrt(np.where(variance >= 0, variance, np.nan))
+        return {"mu": float(se_vals[0]), "gamma": float(se_vals[1])}
 
     def lr_overdispersion(self) -> tuple[float, float]:
         """Likelihood ratio test for overdispersion.
@@ -83,8 +87,10 @@ class BetaBinomialResult:
         -------
         tuple[float, float]
             (test statistic G^2, p-value) with 1 df.
-            Note: The true df may be between 0.5 and 1 since gamma is tested
-            at the boundary.
+            The reported p-value uses chi-square with 1 df. The 50:50
+            mixture of chi-square with 0 and 1 df is a boundary calibration
+            for an interior nuisance mean (0 < mu < 1). At mu = 0 or 1
+            the mean is also on the boundary and this calibration does not apply.
         """
         g2 = 2 * (self.log_likelihood - self.log_lik_mu)
         p_value = stats.chi2.sf(g2, df=1)
@@ -132,6 +138,7 @@ class BetaBinomialSummary:
     lr_association: tuple[float, float]
     method: str
     corrected: bool
+    double: bool = False
 
     @classmethod
     def from_result(
@@ -143,69 +150,55 @@ class BetaBinomialSummary:
         se_dict = result.se()
 
         # Initialize estimates
-        estimates = {"mu": mu, "gamma": gamma, "pc": np.nan, "pd": np.nan, "d_prime": np.nan}
+        estimates = {
+            "mu": mu,
+            "gamma": gamma,
+            "pc": np.nan,
+            "pd": np.nan,
+            "d_prime": np.nan,
+        }
         std_errors: dict[str, float | None] = {k: None for k in estimates}
         ci_lower: dict[str, float | None] = {k: None for k in estimates}
         ci_upper: dict[str, float | None] = {k: None for k in estimates}
 
-        # Fill in mu and gamma SE/CI
+        z = stats.norm.ppf((1 + level) / 2)
         if se_dict is not None:
-            std_errors["mu"] = se_dict["mu"]
-            std_errors["gamma"] = se_dict["gamma"]
+            for parameter, se in se_dict.items():
+                std_errors[parameter] = se
+                estimate = estimates[parameter]
+                ci_lower[parameter] = float(np.clip(estimate - z * se, 0, 1))
+                ci_upper[parameter] = float(np.clip(estimate + z * se, 0, 1))
 
-            alpha = (1 - level) / 2
-            z = stats.norm.ppf(1 - alpha)
-
-            # Wald CI for mu
-            mu_lower = max(0.0, mu - z * se_dict["mu"])
-            mu_upper = min(1.0, mu + z * se_dict["mu"])
-            ci_lower["mu"] = mu_lower
-            ci_upper["mu"] = mu_upper
-
-            # Wald CI for gamma
-            ci_lower["gamma"] = max(0.0, gamma - z * se_dict["gamma"])
-            ci_upper["gamma"] = min(1.0, gamma + z * se_dict["gamma"])
-
-        # Transform mu to pc, pd, d_prime scales
-        if not np.isnan(mu):
+        def transform(value: float, se: float | None = None) -> RescaleResult:
             if result.corrected:
-                # mu is on pd scale
-                obj = rescale(pd=mu, method=result.method)
-            else:
-                # mu is on pc scale
-                obj = rescale(pc=mu, method=result.method)
+                return rescale(
+                    pd=value, se=se, method=result.method, double=result.double
+                )
+            return rescale(pc=value, se=se, method=result.method, double=result.double)
 
-            estimates["pc"] = obj.pc
-            estimates["pd"] = obj.pd
-            estimates["d_prime"] = obj.d_prime
+        if np.isfinite(mu):
+            mu_se = std_errors["mu"]
+            converted = transform(mu, mu_se)
+            for parameter, value in converted.coefficients.items():
+                estimates[parameter] = float(value)
+            for parameter, error in converted.std_err.items():
+                std_errors[parameter] = None if error is None else float(error)
 
-            # Transform SE using delta method (via rescale)
-            if se_dict is not None and se_dict["mu"] is not None:
-                if result.corrected:
-                    obj_se = rescale(pd=mu, se=se_dict["mu"], method=result.method)
-                else:
-                    obj_se = rescale(pc=mu, se=se_dict["mu"], method=result.method)
+            for interval in (ci_lower, ci_upper):
+                limit = interval["mu"]
+                if limit is not None:
+                    if np.isfinite(limit):
+                        for parameter, transformed in transform(
+                            limit
+                        ).coefficients.items():
+                            interval[parameter] = float(transformed)
+                    else:
+                        interval.update(pc=np.nan, pd=np.nan, d_prime=np.nan)
 
-                std_errors["pc"] = obj_se.se_pc
-                std_errors["pd"] = obj_se.se_pd
-                std_errors["d_prime"] = obj_se.se_d_prime
-
-            # Transform CI limits
-            if ci_lower["mu"] is not None and ci_upper["mu"] is not None:
-                if result.corrected:
-                    obj_lower = rescale(pd=mu_lower, method=result.method)
-                    obj_upper = rescale(pd=mu_upper, method=result.method)
-                else:
-                    obj_lower = rescale(pc=mu_lower, method=result.method)
-                    obj_upper = rescale(pc=mu_upper, method=result.method)
-
-                ci_lower["pc"] = obj_lower.pc
-                ci_lower["pd"] = obj_lower.pd
-                ci_lower["d_prime"] = obj_lower.d_prime
-
-                ci_upper["pc"] = obj_upper.pc
-                ci_upper["pd"] = obj_upper.pd
-                ci_upper["d_prime"] = obj_upper.d_prime
+        if not result.corrected:
+            estimates["pc"] = estimates["mu"]
+            std_errors["pc"] = std_errors["mu"]
+            ci_lower["pc"], ci_upper["pc"] = ci_lower["mu"], ci_upper["mu"]
 
         return cls(
             estimates=estimates,
@@ -218,18 +211,25 @@ class BetaBinomialSummary:
             lr_association=result.lr_association(),
             method=result.method,
             corrected=result.corrected,
+            double=result.double,
         )
 
     def __str__(self) -> str:
         """Format summary as string."""
         lines = []
-        model_type = "Chance-corrected beta-binomial" if self.corrected else "Beta-binomial"
-        lines.append(f"{model_type} model for the {self.method} protocol")
+        model_type = (
+            "Chance-corrected beta-binomial" if self.corrected else "Beta-binomial"
+        )
+        protocol = f"double {self.method}" if self.double else self.method
+        lines.append(f"{model_type} model for the {protocol} protocol")
         lines.append(f"with {self.level * 100:.1f}% confidence intervals")
         lines.append("")
 
         # Header
-        lines.append(f"{'Parameter':<10} {'Estimate':>10} {'Std.Err':>10} {'Lower':>10} {'Upper':>10}")
+        lines.append(
+            f"{'Parameter':<10} {'Estimate':>10} {'Std.Err':>10} "
+            f"{'Lower':>10} {'Upper':>10}"
+        )
         lines.append("-" * 55)
 
         # Parameters
@@ -250,10 +250,14 @@ class BetaBinomialSummary:
         lines.append(f"log-likelihood: {self.log_likelihood:.4f}")
 
         g2_od, p_od = self.lr_overdispersion
-        lines.append(f"LR-test of over-dispersion: G^2={g2_od:.4f}, df=1, p-value={p_od:.4g}")
+        lines.append(
+            f"LR-test of over-dispersion: G^2={g2_od:.4f}, df=1, p-value={p_od:.4g}"
+        )
 
         g2_assoc, p_assoc = self.lr_association
-        lines.append(f"LR-test of association: G^2={g2_assoc:.4f}, df=2, p-value={p_assoc:.4g}")
+        lines.append(
+            f"LR-test of association: G^2={g2_assoc:.4f}, df=2, p-value={p_assoc:.4g}"
+        )
 
         return "\n".join(lines)
 
@@ -265,9 +269,7 @@ def _mu_gamma_to_alpha_beta(mu: float, gamma: float) -> tuple[float, float]:
     return alpha, beta
 
 
-def _log_likelihood_standard(
-    params: np.ndarray, x: np.ndarray, n: np.ndarray
-) -> float:
+def _log_likelihood_standard(params: np.ndarray, x: np.ndarray, n: np.ndarray) -> float:
     """Negative log-likelihood for standard beta-binomial model.
 
     Parameters
@@ -289,24 +291,11 @@ def _log_likelihood_standard(
 
     # Log-likelihood: sum of log(Beta(alpha+x, beta+n-x) / Beta(alpha, beta))
     # Plus the binomial coefficient terms (constant)
-    N = len(x)
-    ll = -N * special.betaln(alpha, beta) + np.sum(
+    n_rows = len(x)
+    ll = -n_rows * special.betaln(alpha, beta) + np.sum(
         special.betaln(alpha + x, beta + n - x)
     )
-    return -ll  # Return negative for minimization
-
-
-def _logsumexp(log_values: np.ndarray) -> float:
-    """Compute log(sum(exp(log_values))) in a numerically stable way.
-
-    This is equivalent to scipy.special.logsumexp but inlined for clarity.
-    """
-    if len(log_values) == 0:
-        return -np.inf
-    max_val = np.max(log_values)
-    if np.isinf(max_val):
-        return max_val
-    return max_val + np.log(np.sum(np.exp(log_values - max_val)))
+    return float(-ll)
 
 
 def _log_likelihood_corrected(
@@ -340,33 +329,43 @@ def _log_likelihood_corrected(
         Negative log-likelihood kernel (for minimization).
     """
     mu, gamma = params
+    if gamma == 0:
+        pc = p_guess + (1 - p_guess) * mu
+        return float(-np.sum(
+            x * (np.log(pc) - np.log(p_guess))
+            + (n - x) * (np.log1p(-pc) - np.log1p(-p_guess))
+        ))
+
     alpha, beta = _mu_gamma_to_alpha_beta(mu, gamma)
+    log_ratio = np.log1p(-p_guess) - np.log(p_guess)
+
+    if gamma < .01:
+        # The rising-factorial form avoids subtracting large log-beta terms.
+        j = np.arange(int(n.max()))
+        log_a = np.r_[0, np.cumsum(np.log(mu) + np.log1p(j / alpha))]
+        log_b = np.r_[0, np.cumsum(np.log1p(-mu) + np.log1p(j / beta))]
+        log_ab = np.r_[0, np.cumsum(np.log1p(j / (alpha + beta)))]
+
+        def log_beta_ratio(k: NDArray, failures: int) -> NDArray:
+            return np.asarray(log_a[k] + log_b[failures] - log_ab[k + failures])
+    else:
+        log_beta = special.betaln(alpha, beta)
+
+        def log_beta_ratio(k: NDArray, failures: int) -> NDArray:
+            return np.asarray(special.betaln(alpha + k, beta + failures) - log_beta)
 
     ll = 0.0
-    N = len(x)
-
-    # Log of ratio for probability calculation: log((1-pGuess)/pGuess)
-    log_ratio = np.log(1 - p_guess) - np.log(p_guess)
-
-    for j in range(N):
-        xj, nj = int(x[j]), int(n[j])
-        # Sum over possible true correct counts (i = number of true discriminations)
-        # Using log-space: log(choose(x,i)) + i*log(ratio) + log(beta(a+i, b+n-x))
-        # where log(beta(a,b)) = betaln(a,b)
-        log_terms = np.zeros(xj + 1)
-        for i in range(xj + 1):
-            log_coeff = special.gammaln(xj + 1) - special.gammaln(i + 1) - special.gammaln(xj - i + 1)
-            log_prob = i * log_ratio
-            log_beta = special.betaln(alpha + i, nj - xj + beta)
-            log_terms[i] = log_coeff + log_prob + log_beta
-
-        # Use logsumexp for numerically stable summation
-        ll += _logsumexp(log_terms)
-
-    # Subtract the common Beta(alpha, beta) term (N times)
-    ll -= N * special.betaln(alpha, beta)
-
-    return -ll  # Return negative for minimization
+    for successes, trials in zip(x.astype(int), n.astype(int), strict=True):
+        k = np.arange(successes + 1)
+        log_choose = (
+            special.gammaln(successes + 1)
+            - special.gammaln(k + 1)
+            - special.gammaln(successes - k + 1)
+        )
+        ll += special.logsumexp(
+            log_choose + k * log_ratio + log_beta_ratio(k, trials - successes)
+        )
+    return float(-ll)
 
 
 def betabin(
@@ -376,6 +375,8 @@ def betabin(
     start: tuple[float, float] = (0.5, 0.5),
     vcov: bool = True,
     grad_tol: float = 1e-4,
+    *,
+    double: bool = False,
 ) -> BetaBinomialResult:
     """Fit beta-binomial model to over-dispersed discrimination data.
 
@@ -397,12 +398,20 @@ def betabin(
     vcov : bool, default True
         Whether to compute the variance-covariance matrix.
     grad_tol : float, default 1e-4
-        Gradient tolerance for convergence warning.
+        Gradient tolerance scaled by the number of rows or magnitude
+        of the log-likelihood, whichever is larger.
+
+    double : bool, default False
+        Use the chance probability from the double protocol.
 
     Returns
     -------
     BetaBinomialResult
         Fitted model result with coefficients, vcov, log-likelihood, etc.
+
+    Notes
+    -----
+    Dispersion is unidentified at mu = 0 or 1 and is reported as zero.
 
     Raises
     ------
@@ -425,59 +434,92 @@ def betabin(
     if data.shape[0] < 3:
         raise ValueError("'data' must have at least 3 rows")
 
-    x = data[:, 0].astype(float)
-    n = data[:, 1].astype(float)
-
+    if data.dtype.kind not in "iuf":
+        raise ValueError("Successes and trials must be integer counts")
+    x, n = data.T
+    if np.any(~np.isfinite(data)) or np.any(data != np.floor(data)):
+        raise ValueError("Successes and trials must be integer counts")
+    if np.any(n <= 0):
+        raise ValueError("Trial counts must be positive")
     if np.any(x < 0) or np.any(x > n):
         raise ValueError("Successes must be between 0 and trials")
 
+    x, n = data.astype(np.float64).T
+
     # Validate start values
-    if any(s <= 1e-3 or s >= 1 - 1e-3 for s in start):
+    if len(start) != 2 or not all(0 < value < 1 for value in start):
         raise ValueError("start values must be in the open interval (0, 1)")
 
     # Get protocol info
     protocol = parse_protocol(method)
     method_str = protocol.value
-    link = get_link(method_str)
+    link = get_link(method_str, double=double)
     p_guess = link.p_guess
 
     # Set up bounds (log-space arithmetic allows small gamma values)
-    lower = np.array([1e-6, 1e-6])
+    lower = np.array([1e-6, 0.0 if corrected else 1e-6])
     upper = np.array([1 - 1e-6, 1 - 1e-6])
 
     # Define objective function
-    if corrected:
-        def objective(params):
+    def objective(params: NDArray[np.float64]) -> float:
+        if corrected:
             return _log_likelihood_corrected(params, x, n, p_guess)
-    else:
-        def objective(params):
-            return _log_likelihood_standard(params, x, n)
+        return _log_likelihood_standard(params, x, n)
 
     # Optimize
     result = optimize.minimize(
         objective,
         x0=np.array(start),
         method="L-BFGS-B",
-        bounds=list(zip(lower, upper)),
-        options={"ftol": 1e-10, "gtol": 1e-8},
+        bounds=list(zip(lower, upper, strict=True)),
+        options={"ftol": 1e-13, "gtol": 1e-8},
     )
 
+    if not np.isfinite(result.fun) or not np.all(np.isfinite(result.x)):
+        raise RuntimeError("Beta-binomial optimization returned a non-finite fit")
+
+    # The interior objectives omit constants shared by all parameter values.
+    factor = np.sum(
+        special.gammaln(n + 1) - special.gammaln(x + 1) - special.gammaln(n - x + 1)
+    )
+    if corrected:
+        factor += np.sum((n - x) * np.log1p(-p_guess) + x * np.log(p_guess))
+
+    p_obs = float(np.sum(x) / np.sum(n))
+    null_pc = max(p_obs, p_guess) if corrected else p_obs
+    null_mu = float(pc_to_pd(null_pc, p_guess)[0]) if corrected else null_pc
+    log_lik_mu = float(np.sum(stats.binom.logpmf(x, n, null_pc)))
+    log_lik_null = float(np.sum(stats.binom.logpmf(x, n, p_guess)))
+    log_lik = float(factor - result.fun)
     coef = result.x
+
+    # At gamma = 0 the model is binomial. At mu = 0 or 1 the
+    # latent distribution is a point mass for every value of gamma.
+    boundary_pc = (null_pc, p_guess if corrected else 0.0, 1.0)
+    boundary_mu = (null_mu, 0.0, 1.0)
+    for pc, mu in zip(boundary_pc, boundary_mu, strict=True):
+        boundary_ll = float(np.sum(stats.binom.logpmf(x, n, pc)))
+        if boundary_ll >= log_lik - 1e-12 * max(1.0, abs(log_lik)):
+            log_lik = boundary_ll
+            coef = np.array([mu, 0.0])
     mu, gamma = coef
 
     # Check gradient at optimum
     if all(coef > lower) and all(coef < upper):
         # Compute gradient numerically
-        eps = 1e-7
+        steps = np.minimum(1e-7, 0.25 * np.minimum(coef - lower, upper - coef))
         grad = np.zeros(2)
         for i in range(2):
             params_plus = coef.copy()
-            params_plus[i] += eps
+            params_plus[i] += steps[i]
             params_minus = coef.copy()
-            params_minus[i] -= eps
-            grad[i] = (objective(params_plus) - objective(params_minus)) / (2 * eps)
+            params_minus[i] -= steps[i]
+            grad[i] = (objective(params_plus) - objective(params_minus)) / (
+                2 * steps[i]
+            )
 
-        if np.max(np.abs(grad)) > grad_tol:
+        scaled_tolerance = grad_tol * max(len(x), abs(log_lik), 1.0)
+        if np.max(np.abs(grad)) > scaled_tolerance:
             warnings.warn(
                 f"Optimizer terminated with max|gradient|: {np.max(np.abs(grad)):.2e}",
                 stacklevel=2,
@@ -489,29 +531,14 @@ def betabin(
     vcov_matrix = None
     if vcov and all(coef > lower) and all(coef < upper):
         # Compute Hessian numerically
-        hess = _compute_hessian(objective, coef)
+        hess = _compute_hessian(objective, coef, lower=lower)
         try:
             vcov_matrix = np.linalg.inv(hess)
         except np.linalg.LinAlgError:
             vcov_matrix = None
 
-    # Compute log-likelihoods for tests
-    # Factor (binomial coefficients) - constant term
-    factor = np.sum(special.gammaln(n + 1) - special.gammaln(x + 1) - special.gammaln(n - x + 1))
-    if corrected:
-        factor += np.sum((n - x) * np.log(1 - p_guess)) + np.sum(x * np.log(p_guess))
-
-    log_lik = -result.fun + factor
-
-    # Null model: binomial with p = p_guess
-    log_lik_null = np.sum(stats.binom.logpmf(x.astype(int), n.astype(int), p_guess))
-
-    # Mu-only model: binomial with p = observed proportion
-    p_obs = np.sum(x) / np.sum(n)
-    log_lik_mu = np.sum(stats.binom.logpmf(x.astype(int), n.astype(int), p_obs))
-
     return BetaBinomialResult(
-        coefficients={"mu": mu, "gamma": gamma},
+        coefficients={"mu": float(mu), "gamma": float(gamma)},
         vcov=vcov_matrix,
         log_likelihood=log_lik,
         log_lik_null=log_lik_null,
@@ -520,14 +547,25 @@ def betabin(
         method=method_str,
         corrected=corrected,
         convergence=0 if result.success else 1,
-        message=result.message,
+        message=str(result.message),
         n_iter=result.nit,
         _p_guess=p_guess,
+        double=double,
     )
 
 
-def _compute_hessian(func, x, eps=1e-5):
+def _compute_hessian(
+    func: Callable[[NDArray[np.float64]], float],
+    x: NDArray[np.float64],
+    eps: float = 1e-5,
+    *,
+    lower: NDArray[np.float64] | float = 1e-6,
+) -> NDArray[np.float64]:
     """Compute Hessian matrix numerically using finite differences."""
+    distance = np.minimum(x - lower, 1 - 1e-6 - x)
+    if np.any(distance <= 0):
+        raise ValueError("Hessian requires interior parameters")
+    steps = np.minimum(eps, 0.25 * distance)
     n = len(x)
     hess = np.zeros((n, n))
 
@@ -538,16 +576,18 @@ def _compute_hessian(func, x, eps=1e-5):
             x_mp = x.copy()
             x_mm = x.copy()
 
-            x_pp[i] += eps
-            x_pp[j] += eps
-            x_pm[i] += eps
-            x_pm[j] -= eps
-            x_mp[i] -= eps
-            x_mp[j] += eps
-            x_mm[i] -= eps
-            x_mm[j] -= eps
+            x_pp[i] += steps[i]
+            x_pp[j] += steps[j]
+            x_pm[i] += steps[i]
+            x_pm[j] -= steps[j]
+            x_mp[i] -= steps[i]
+            x_mp[j] += steps[j]
+            x_mm[i] -= steps[i]
+            x_mm[j] -= steps[j]
 
-            hess[i, j] = (func(x_pp) - func(x_pm) - func(x_mp) + func(x_mm)) / (4 * eps * eps)
+            hess[i, j] = (func(x_pp) - func(x_pm) - func(x_mp) + func(x_mm)) / (
+                4 * steps[i] * steps[j]
+            )
             hess[j, i] = hess[i, j]
 
     return hess

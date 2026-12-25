@@ -5,6 +5,33 @@ All notable changes to sensPy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-24
+
+### Changed
+
+- `anota()` now interprets `x2` as the number of false alarms. It counts Not-A samples called A, following sensR.
+  For calls written against an earlier release, convert correct rejections with `new_x2 = n2 - old_x2`.
+
+  ```python
+  from senspy import anota
+
+  n2 = 100
+  old_x2 = 90
+  new_x2 = n2 - old_x2
+  fit = anota(x1=80, n1=100, x2=new_x2, n2=n2)
+  ```
+
+  New code can use the explicit `false_alarms` and `n_not_a` arguments.
+
+- Double protocols are available through the public link, discrimination, rescaling, and beta-binomial functions.
+- `stable_exact` finds a sample size above which exact power stays at or above the target.
+
+### Fixed
+
+- Corrected exact psychometric links and derivatives, exact tail probabilities, group comparisons, and confidence intervals.
+- Improved boundary handling in the beta-binomial, same-different, DOD, and 2-AC models.
+- Regenerated the verification fixtures from sensR 1.5-5 and corrected the documentation examples.
+
 ## [0.1.0] - 2025-12-17
 
 ### Added
@@ -66,7 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Comparison with sensR
 
-sensPy aims for numerical parity with sensR v1.5-3. Key differences:
+sensPy 0.3.0 is tested against sensR 1.5-5.
 
 | Feature | sensR (R) | sensPy (Python) |
 |---------|-----------|-----------------|
@@ -76,4 +103,4 @@ sensPy aims for numerical parity with sensR v1.5-3. Key differences:
 | CI methods | Profile likelihood | Profile likelihood |
 | Optimization | `optim()` | `scipy.optimize` |
 
-Results should match within floating-point tolerance (typically 1e-10 for coefficients).
+Parity tolerances depend on the calculation. The fixture tests use absolute tolerances of 1e-6 for link probabilities and derivatives and 1e-5 for inverse links. Optimized fits use model-specific tolerances.

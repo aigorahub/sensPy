@@ -91,16 +91,17 @@ All standard protocols with single and double variants:
 ## Quick Start
 
 ```python
-from senspy import discrim, discrim_power
+from senspy import discrim, dprime_power
 
 # Analyze a Triangle test result (80 correct out of 100)
 result = discrim(correct=80, total=100, method="triangle")
 print(f"d-prime: {result.d_prime:.3f}")
-print(f"95% CI: [{result.ci_lower:.3f}, {result.ci_upper:.3f}]")
+lower, upper = result.confint()
+print(f"95% CI: [{lower:.3f}, {upper:.3f}]")
 print(f"p-value: {result.p_value:.4g}")
 
 # Calculate power for a future test
-power = discrim_power(d_prime=1.5, sample_size=100, method="triangle")
+power = dprime_power(d_prime_a=1.5, sample_size=100, method="triangle")
 print(f"Power: {power:.1%}")
 ```
 
@@ -115,9 +116,9 @@ print(f"delta: {sd.delta:.3f}, tau: {sd.tau:.3f}")
 result = dprime_compare(
     correct=[80, 65, 90],
     total=[100, 100, 100],
-    method="triangle"
+    protocol=["triangle"] * 3,
 )
-print(f"Chi-square: {result.statistic:.2f}, p={result.p_value:.4f}")
+print(f"Chi-square: {result.stat_value:.2f}, p={result.p_value:.4f}")
 ```
 
 ## Disclaimer
