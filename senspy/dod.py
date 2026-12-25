@@ -670,41 +670,55 @@ def dod_fit(
             result[:threshold_count] = np.cumsum(parameters[:threshold_count])
             return result
 
+        lower = np.r_[np.full(threshold_count, 1e-8),
+                      np.zeros(len(start) - threshold_count)]
+
+        def increment_objective(parameters: NDArray) -> float:
+            return float(objfun(decode(parameters)))
+
         result = optimize.minimize(
-            lambda par: objfun(decode(par)),
+            increment_objective,
             increments,
             method="L-BFGS-B",
-            bounds=[(1e-8, None)] * threshold_count
-            + [(0.0, None)] * (len(start) - threshold_count),
+            bounds=[(limit, None) for limit in lower],
             options={"ftol": 1e-13, **control.opt_options},
         )
 
-        par = decode(result.x)
         convergence = 0 if result.success else result.status
+        parameters = result.x
+        if case != "tau" and np.isfinite(result.fun):
+            null = np.array([0.0])
+            if case == "both":
+                null_tau = _dod_null_tau_internal(same, diff)
+                null = np.r_[np.diff(null_tau, prepend=0.0), 0.0]
+            if np.all(np.isfinite(null)) and np.all(null >= lower):
+                null_nll = increment_objective(null)
+                if null_nll <= result.fun + 1e-12 * max(1.0, abs(result.fun)):
+                    parameters = null
+        par = decode(parameters)
 
-        lower = np.r_[np.full(threshold_count, 1e-8),
-                      np.zeros(len(start) - threshold_count)]
-        distance = result.x - lower
-        active = distance <= 64 * np.finfo(float).eps * np.maximum(1, np.abs(result.x))
-        step = 1e-5 * np.maximum(1, np.abs(result.x))
+        distance = parameters - lower
+        bound_tolerance = 64 * np.finfo(float).eps
+        active = distance <= bound_tolerance * np.maximum(1, np.abs(parameters))
+        step = 1e-5 * np.maximum(1, np.abs(parameters))
         unidentified = case != "tau" and distance[-1] <= step[-1]
         jacobian = np.eye(len(start))
         jacobian[:threshold_count, :threshold_count] = np.tril(
             np.ones((threshold_count, threshold_count))
         )
 
-        def increment_objective(parameters: NDArray) -> float:
-            return float(objfun(decode(parameters)))
-
         if control.get_grad:
-            increment_gradient = np.asarray(result.jac).copy()
-            for i in np.flatnonzero(~active):
-                increment = np.zeros_like(result.x)
-                increment[i] = min(1e-6, distance[i] / 4)
-                increment_gradient[i] = (
-                    increment_objective(result.x + increment)
-                    - increment_objective(result.x - increment)
-                ) / (2 * increment[i])
+            increment_gradient = np.empty_like(parameters)
+            for i, on_bound in enumerate(active):
+                increment = np.zeros_like(parameters)
+                increment[i] = 1e-6 if on_bound else min(1e-6, distance[i] / 4)
+                upper = increment_objective(parameters + increment)
+                lower_value = increment_objective(
+                    parameters if on_bound else parameters - increment
+                )
+                increment_gradient[i] = (upper - lower_value) / (
+                    increment[i] if on_bound else 2 * increment[i]
+                )
             gradient = np.linalg.solve(jacobian.T, increment_gradient)
             projected = np.where(active, np.minimum(increment_gradient, 0),
                                  increment_gradient)
@@ -725,7 +739,7 @@ def dod_fit(
                     warn("Covariance unavailable at a parameter boundary", stacklevel=2)
             else:
                 h_inc = _numerical_hessian(
-                    increment_objective, result.x, np.minimum(step, distance / 8)
+                    increment_objective, parameters, np.minimum(step, distance / 8)
                 )
                 try:
                     if not np.all(np.isfinite(h_inc)):
@@ -906,7 +920,8 @@ def dod(
     and null models. With two categories it agrees with the observed-count
     Pearson statistic when the alternative fit reproduces the observed
     counts. The fitted-model divergence has one degree of freedom under
-    regular interior conditions. Use likelihood at the boundary d_prime0 = 0.
+    regular interior conditions. Wald inference is unreliable near zero
+    and at very large d-prime. Use likelihood at the boundary d_prime0 = 0.
 
     Parameters
     ----------
@@ -1303,8 +1318,9 @@ def dod_power(
 
     Notes
     -----
-    Wald inference is unreliable near zero d-prime. Converged near-zero
-    fits without a standard error count as non-rejections for "less" and
+    Wald inference is unreliable near zero and at very large d-prime.
+    Converged near-zero fits without a standard error count as
+    non-rejections for "less" and
     "two.sided", and for "greater" when the estimate is at or below the
     null within numerical tolerance. Unusable fits are excluded with a
     warning. Power is undefined when no simulation fits can be used.

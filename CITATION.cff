@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 title: "sensPy: Thurstonian Models for Sensory Discrimination in Python"
 version: "0.3.0"
-date-released: 2025-12-16
+date-released: 2026-12-24
 repository-code: "https://github.com/aigorahub/sensPy"
 url: "https://github.com/aigorahub/sensPy"
 license: GPL-2.0-or-later

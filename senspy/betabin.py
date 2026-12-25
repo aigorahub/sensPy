@@ -499,7 +499,7 @@ def betabin(
     boundary_mu = (null_mu, 0.0, 1.0)
     for pc, mu in zip(boundary_pc, boundary_mu, strict=True):
         boundary_ll = float(np.sum(stats.binom.logpmf(x, n, pc)))
-        if boundary_ll >= log_lik:
+        if boundary_ll >= log_lik - 1e-12 * max(1.0, abs(log_lik)):
             log_lik = boundary_ll
             coef = np.array([mu, 0.0])
     mu, gamma = coef

@@ -12,6 +12,8 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy import stats
 
+from senspy.utils.transforms import pd_to_pc
+
 
 def delimit(
     x: ArrayLike,
@@ -171,7 +173,7 @@ def find_critical(
     sample_size = int(sample_size)
 
     # Compute pc (proportion correct) under H0
-    pc = pd0 + p0 * (1 - pd0)
+    pc = float(pd_to_pc(pd0, p0).item())
 
     return int(binomial_cutoffs(np.array([sample_size]), alpha, pc, test)[0])
 

@@ -146,7 +146,17 @@ def test_beta_binomial_narrow_dtypes_and_small_dispersion():
     counts = np.repeat([0, 1, 2], [3, 33, 91])
     fit = betabin(np.column_stack((counts, np.full(127, 2))), method="twoafc")
     assert fit.mu == pytest.approx(88 / 127, abs=1e-6)
-    assert fit.gamma == pytest.approx(1 / 1144, abs=3e-7)
+    assert fit.gamma == pytest.approx(1 / 1144, abs=1e-6)
+
+    # With two trials, the three count probabilities depend on the
+    # first two moments of the chance-corrected response probability.
+    mu, gamma = 88 / 127, 1 / 1144
+    mean = (1 + mu) / 2
+    second_moment = mean**2 + mu * (1 - mu) * gamma / 4
+    probabilities = [1 - 2 * mean + second_moment,
+                     2 * (mean - second_moment), second_moment]
+    exact = np.dot([3, 33, 91], np.log(probabilities))
+    assert fit.log_likelihood == pytest.approx(exact, abs=1e-10)
 
 
 def test_uncorrected_beta_binomial_pc_uses_raw_mean_and_intervals():

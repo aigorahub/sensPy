@@ -257,6 +257,8 @@ class TestDodFunction:
         assert result.vcov is None
         assert np.isnan(result.se_d_prime)
 
+
+class TestOptimalTau:
     def test_equi_prob_method(self):
         result = optimal_tau(d_prime=1.0, ncat=4, method="equi_prob")
         assert "tau" in result

@@ -6,8 +6,10 @@ or a paired preference test with a "no-preference" option.
 Data format: (count_A, count_no_preference, count_B)
 """
 
+import math
 import warnings
 from dataclasses import dataclass
+from numbers import Real
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -320,14 +322,34 @@ def _lr_test_2ac(
     """
     x = data.astype(float)
 
-    # Get MLE d-prime
-    est = _estimate_2ac(data, compute_vcov=False)
-    d_prime_hat = est["coefficients"][1, 0]
-    log_lik_max = est["log_likelihood"]
-
-    nll_0 = _profile_nll_2ac(x, d_prime_0)
-    lr_stat = max(0.0, 2 * (log_lik_max + nll_0))
-    lroot = 0.0 if lr_stat == 0 else np.sign(d_prime_hat - d_prime_0) * np.sqrt(lr_stat)
+    if d_prime_0 == 0.0:
+        left, right = float(x[0]), float(x[2])
+        outer = left + right
+        lroot = 0.0
+        if outer > 0:
+            t = (right - left) / outer
+            if abs(t) < 1e-3:
+                # Stable series for opposing likelihood terms near a tie.
+                t2 = t * t
+                lr = outer * t2 * (1 + t2 * (
+                    1 / 6 + t2 * (1 / 15 + t2 * (1 / 28 + t2 / 45))
+                ))
+            else:
+                lr = 2 * max(0.0, sum(
+                    count * math.log(2 * (count / outer))
+                    for count in (left, right) if count > 0
+                ))
+            lroot = math.copysign(math.sqrt(lr), t)
+    else:
+        est = _estimate_2ac(data, compute_vcov=False)
+        d_prime_hat = est["coefficients"][1, 0]
+        nll_0 = _profile_nll_2ac(x, d_prime_0)
+        lr = 2 * (est["log_likelihood"] + nll_0)
+        if np.isnan(lr):
+            raise ValueError("2-AC likelihood ratio is undefined")
+        lroot = 0.0 if lr <= 0 else float(
+            np.sign(d_prime_hat - d_prime_0) * np.sqrt(lr)
+        )
 
     # P-value based on alternative
     if alternative == "greater":
@@ -440,6 +462,7 @@ def twoac(
     -------
     TwoACResult
         Result object with estimates, confidence intervals, and test results.
+        The likelihood interval is computed even when covariance is unavailable.
 
     Examples
     --------
@@ -454,14 +477,19 @@ def twoac(
     """
     # Validate inputs
     data = np.asarray(data, dtype=float)
-    if len(data) != 3:
+    if data.shape != (3,):
         raise ValueError("'data' must be a vector of length 3")
-    if not np.allclose(np.round(data), data):
-        raise ValueError("'data' must contain integer values")
+    if not np.all(np.isfinite(data)) or np.any(np.abs(data - np.round(data)) > 1e-8):
+        raise ValueError("'data' must contain finite integer values")
     if np.any(data < 0):
         raise ValueError("'data' must contain non-negative values")
-
-    data = np.round(data).astype(int)
+    data = np.round(data)
+    with np.errstate(over="ignore"):
+        total = np.sum(data)
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError("'data' must have a finite positive total")
+    if not isinstance(d_prime_0, Real) or not math.isfinite(d_prime_0):
+        raise ValueError("'d_prime_0' must be a finite scalar")
 
     statistic = statistic.lower()
     if statistic not in ("likelihood", "wald"):

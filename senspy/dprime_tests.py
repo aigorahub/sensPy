@@ -249,7 +249,7 @@ def dprime_table(
 
         # Compute se(d-prime) using delta method
         deriv = float(psy_deriv(dprime, prot).item())
-        if np.isfinite(deriv) and deriv > 0:
+        if np.isfinite(dprime) and dprime > 0 and np.isfinite(deriv) and deriv > 0:
             se_dprime = se_p_hat / deriv
         else:
             se_dprime = np.nan
@@ -334,6 +334,8 @@ def _dprime_estim(
     tuple[float, float, float | None]
         (d_prime_estimate, se_estimate, nll_at_estimate or None)
     """
+    if estim not in {"ML", "weighted_avg"}:
+        raise ValueError(f"Unknown estim: {estim!r}; expected 'ML' or 'weighted_avg'")
     if estim == "ML":
         # Maximum likelihood estimation
         if all(row.correct == row.total for row in data):
@@ -616,10 +618,11 @@ def dprime_compare(
         p_exp = np.array([psy_fun(d_exp, p).item() for p in protocols])
         p_hat = np.array([row.p_hat for row in data])
         var_p = p_hat * (1 - p_hat) / n
-        diff = p_hat - p_exp
-        nonzero = diff != 0
-        with np.errstate(divide="ignore"):
-            chi_square = np.sum(diff[nonzero] ** 2 / var_p[nonzero])
+        if np.any(var_p == 0):
+            raise ValueError(
+                "Boundary cases occurred: use 'likelihood' or 'Pearson' instead"
+            )
+        chi_square = np.sum((p_hat - p_exp) ** 2 / var_p)
 
     elif statistic == "Wald.d":
         dprimes = np.array([row.dprime for row in data])
@@ -675,12 +678,12 @@ def _p_adjust(pvals: NDArray, method: str = "holm") -> NDArray:
         Adjusted p-values.
     """
     pvals = np.asarray(pvals, dtype=float).ravel()
-    n = len(pvals)
 
     if method == "none":
         return pvals
     elif method == "bonferroni":
-        return np.asarray(np.minimum(pvals * n, 1.0), dtype=float)
+        n_observed = np.count_nonzero(~np.isnan(pvals))
+        return np.asarray(np.minimum(pvals * n_observed, 1.0), dtype=float)
     elif method == "holm":
         observed = np.flatnonzero(~np.isnan(pvals))
         order = observed[np.argsort(pvals[observed])]
