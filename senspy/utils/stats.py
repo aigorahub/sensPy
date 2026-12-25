@@ -173,27 +173,29 @@ def find_critical(
     # Compute pc (proportion correct) under H0
     pc = pd0 + p0 * (1 - pd0)
 
-    if test == "difference":
-        # Find smallest x such that P(X >= x) <= alpha
-        # This is equivalent to finding x where P(X <= x-1) >= 1-alpha
-        for x in range(sample_size + 2):
-            p_upper = 1 - stats.binom.cdf(x - 1, sample_size, pc)
-            if p_upper <= alpha:
-                return x
-        return sample_size + 1  # No rejection possible
+    return int(binomial_cutoffs(np.array([sample_size]), alpha, pc, test)[0])
 
-    elif test == "similarity":
-        # Find largest x such that P(X <= x) <= alpha
-        for x in range(sample_size, -2, -1):
-            p_lower = stats.binom.cdf(x, sample_size, pc)
-            if p_lower <= alpha:
-                return x
-        return -1  # No rejection possible
 
-    else:
-        raise ValueError(
-            f"Unknown test: {test!r}. Must be 'difference' or 'similarity'."
-        )
+def binomial_cutoffs(
+    sizes: NDArray[np.int64], alpha: float, probability: float, test: str
+) -> NDArray[np.int64]:
+    """Bisect the inclusive binomial tails for one or more sample sizes."""
+    if test not in {"difference", "similarity"}:
+        raise ValueError(f"Unknown test: {test!r}")
+    alpha *= 1 + 4 * np.finfo(float).eps
+    lower = np.full_like(sizes, -1)
+    upper = sizes + 1
+    active = upper - lower > 1
+    while np.any(active):
+        middle = lower + (upper - lower) // 2
+        if test == "difference":
+            on_lower_side = stats.binom.sf(middle - 1, sizes, probability) > alpha
+        else:
+            on_lower_side = stats.binom.cdf(middle, sizes, probability) <= alpha
+        lower = np.where(active & on_lower_side, middle, lower)
+        upper = np.where(active & ~on_lower_side, middle, upper)
+        active = upper - lower > 1
+    return upper if test == "difference" else lower
 
 
 def test_critical(
@@ -227,10 +229,11 @@ def test_critical(
     -----
     Corresponds to `test.crit()` in sensR's utils.R.
     """
+    alpha *= 1 + 4 * np.finfo(float).eps
     if test in ("difference", "greater"):
         # xcr is critical if P(X >= xcr) <= alpha and P(X >= xcr-1) > alpha
-        p_at_xcr = 1 - stats.binom.cdf(xcr - 1, sample_size, p_correct)
-        p_at_xcr_minus_1 = 1 - stats.binom.cdf(xcr - 2, sample_size, p_correct)
+        p_at_xcr = stats.binom.sf(xcr - 1, sample_size, p_correct)
+        p_at_xcr_minus_1 = stats.binom.sf(xcr - 2, sample_size, p_correct)
         return p_at_xcr <= alpha < p_at_xcr_minus_1
 
     elif test in ("similarity", "less"):

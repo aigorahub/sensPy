@@ -13,18 +13,18 @@ potentially using different protocols (triangle, duotrio, etc.).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Literal
+from warnings import warn
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy import optimize
-from scipy.special import comb, xlogy
+from scipy.special import xlogy
 from scipy.stats import norm
 
-from senspy.core.types import Protocol, parse_protocol
 from senspy.links import get_link, psy_deriv, psy_fun, psy_inv
-from senspy.utils.stats import delimit, normal_pvalue
-from senspy.utils.transforms import pc_to_pd
+from senspy.utils.stats import normal_pvalue
 
 
 @dataclass
@@ -192,8 +192,17 @@ def dprime_table(
     ValueError
         If inputs are invalid.
     """
-    correct = np.asarray(correct, dtype=int)
-    total = np.asarray(total, dtype=int)
+    def integer_counts(values: ArrayLike) -> NDArray[np.int64]:
+        counts = np.asarray(values, dtype=object)
+        if counts.ndim != 1 or any(
+            isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral)
+            for value in counts
+        ):
+            raise ValueError("correct and total must contain integer counts")
+        return np.asarray(counts, dtype=np.int64)
+
+    correct = integer_counts(correct)
+    total = integer_counts(total)
     protocol = np.asarray(protocol, dtype=str)
 
     # Validate inputs
@@ -216,9 +225,9 @@ def dprime_table(
 
     rows = []
     for i in range(len(correct)):
-        x = correct[i]
-        n = total[i]
-        prot = protocol[i]
+        x = int(correct[i])
+        n = int(total[i])
+        prot = str(protocol[i])
         p_guess = _get_p_guess(prot)
 
         # Compute p_hat
@@ -229,10 +238,10 @@ def dprime_table(
         se_p_hat = np.sqrt(p_hat * (1 - p_hat) / n)
 
         # Compute d-prime
-        dprime = psy_inv(p_hat, prot)
+        dprime = float(psy_inv(p_hat, prot).item())
 
         # Compute se(d-prime) using delta method
-        deriv = psy_deriv(dprime, prot)
+        deriv = float(psy_deriv(dprime, prot).item())
         if np.isfinite(deriv) and deriv > 0:
             se_dprime = se_p_hat / deriv
         else:
@@ -256,7 +265,7 @@ def dprime_table(
 def _safe_binomial_loglik(x: float, n: float, p: float) -> float:
     """Compute binomial log-likelihood safely, handling edge cases.
 
-    Uses xlogy to handle 0*log(0) = 0 and clips p to avoid log(0).
+    Uses xlogy to handle 0*log(0) = 0 at the binomial boundaries.
 
     Parameters
     ----------
@@ -272,8 +281,6 @@ def _safe_binomial_loglik(x: float, n: float, p: float) -> float:
     float
         Log-likelihood value.
     """
-    # Clip p to avoid exact 0 or 1
-    p = np.clip(p, 1e-10, 1 - 1e-10)
     # xlogy(x, y) = x * log(y), with xlogy(0, 0) = 0
     return float(xlogy(x, p) + xlogy(n - x, 1 - p))
 
@@ -322,13 +329,23 @@ def _dprime_estim(
     """
     if estim == "ML":
         # Maximum likelihood estimation
+        if all(row.correct == row.total for row in data):
+            return np.inf, np.nan, 0.0
+        def objective(d_prime: float) -> float:
+            nll = _dprime_nll(d_prime, data)
+            return nll if np.isfinite(nll) else 1e100
+
         result = optimize.minimize_scalar(
-            lambda dp: _dprime_nll(dp, data),
-            bounds=(0, 10),
+            objective,
+            bounds=(0, 20),
             method="bounded",
+            options={"xatol": 1e-10},
         )
-        d_exp = result.x
-        nll_exp = result.fun
+        at_zero = _dprime_nll(0, data)
+        if at_zero <= result.fun:
+            return 0.0, np.nan, at_zero
+        d_exp = float(result.x)
+        nll_exp = float(result.fun)
 
         # Compute standard error from Hessian
         if d_exp < 1e-4:
@@ -351,7 +368,7 @@ def _dprime_estim(
         dprimes = np.array([row.dprime for row in data])
         se_dprimes = np.array([row.se_dprime for row in data])
 
-        if not np.all(np.isfinite(np.concatenate([dprimes, se_dprimes]))):
+        if not np.all(np.isfinite(np.concatenate([dprimes, se_dprimes]))) or np.any(se_dprimes <= 0):
             raise ValueError(
                 "Boundary cases occurred: use 'estim = ML' instead"
             )
@@ -453,9 +470,11 @@ def dprime_test(
         nll_0 = _dprime_nll(dprime0, data)
         if nll_exp is None:
             nll_exp = _dprime_nll(d_exp, data)
-        LR = 2 * (nll_0 - nll_exp)
-        # Signed likelihood root statistic
-        stat_value = np.sign(d_exp - dprime0) * np.sqrt(abs(LR))
+        lr = 2 * (nll_0 - nll_exp)
+        if lr < -np.sqrt(np.finfo(float).eps):
+            warn("The estimated d-prime fits worse than the null; using a zero likelihood ratio",
+                 RuntimeWarning, stacklevel=2)
+        stat_value = float(np.sign(d_exp - dprime0) * np.sqrt(max(0.0, lr)))
     else:  # Wald
         if not np.all(np.isfinite([d_exp, se_exp])):
             raise ValueError(
@@ -464,7 +483,7 @@ def dprime_test(
         stat_value = (d_exp - dprime0) / se_exp
 
     # Compute p-value
-    p_value = normal_pvalue(stat_value, alternative)
+    p_value = float(normal_pvalue(stat_value, alternative).item())
 
     # Compute Wald confidence interval
     alpha = (1 - conf_level) / 2
@@ -564,14 +583,11 @@ def dprime_compare(
     protocols = [row.protocol for row in data]
 
     if statistic == "likelihood":
-        # Expected counts under common d-prime
-        # psy_fun returns arrays, so we extract scalar values
-        p_exp = np.array([psy_fun(d_exp, p).item() for p in protocols])
-        E = np.concatenate([n * p_exp, n * (1 - p_exp)])
-        # Avoid log(0)
-        O_safe = np.maximum(O, 1e-10)
-        E_safe = np.maximum(E, 1e-10)
-        X = 2 * np.sum(O_safe * np.log(O_safe / E_safe))
+        common = d_exp if estim == "ML" else _dprime_estim(data)[0]
+        separate = sum(
+            _safe_binomial_loglik(row.correct, row.total, row.p_hat) for row in data
+        )
+        X = 2 * max(0.0, separate + _dprime_nll(common, data))
 
     elif statistic == "Pearson":
         p_exp = np.array([psy_fun(d_exp, p).item() for p in protocols])
@@ -583,8 +599,10 @@ def dprime_compare(
         p_exp = np.array([psy_fun(d_exp, p).item() for p in protocols])
         p_hat = np.array([row.p_hat for row in data])
         var_p = p_hat * (1 - p_hat) / n
-        var_p_safe = np.maximum(var_p, 1e-10)
-        X = np.sum((p_hat - p_exp) ** 2 / var_p_safe)
+        diff = p_hat - p_exp
+        nonzero = diff != 0
+        with np.errstate(divide="ignore"):
+            X = np.sum(diff[nonzero] ** 2 / var_p[nonzero])
 
     elif statistic == "Wald.d":
         dprimes = np.array([row.dprime for row in data])
@@ -638,7 +656,7 @@ def _p_adjust(pvals: NDArray, method: str = "holm") -> NDArray:
     NDArray
         Adjusted p-values.
     """
-    pvals = np.asarray(pvals)
+    pvals = np.asarray(pvals, dtype=float).ravel()
     n = len(pvals)
 
     if method == "none":
@@ -681,8 +699,8 @@ def _get_letters(signifs: dict[str, bool]) -> dict[str, str]:
     for name in signifs.keys():
         parts = name.split(" - ")
         groups.update(parts)
-    groups = sorted(groups)
-    n = len(groups)
+    ordered_groups = sorted(groups, key=lambda name: int(name.removeprefix("group")))
+    n = len(ordered_groups)
 
     if n == 0:
         return {}
@@ -693,14 +711,18 @@ def _get_letters(signifs: dict[str, bool]) -> dict[str, str]:
     for comp_name, is_sig in signifs.items():
         if is_sig:
             parts = comp_name.split(" - ")
-            i = groups.index(parts[0])
-            j = groups.index(parts[1])
+            i = ordered_groups.index(parts[0])
+            j = ordered_groups.index(parts[1])
             non_sig[i][j] = False
             non_sig[j][i] = False
 
     # Each group gets a set of letters
     letters = [set() for _ in range(n)]
     current_letter = 0
+
+    def token(index: int) -> str:
+        prefix, code = divmod(index, 26)
+        return "." * prefix + chr(ord("a") + code)
 
     # Greedy clique cover: find maximal cliques in non-significance graph
     # and assign the same letter to all members of each clique
@@ -712,7 +734,7 @@ def _get_letters(signifs: dict[str, bool]) -> dict[str, str]:
 
     while uncovered_pairs:
         # Find a maximal clique starting from an uncovered pair
-        pair = next(iter(uncovered_pairs))
+        pair = min(uncovered_pairs)
         clique = {pair[0], pair[1]}
 
         # Try to extend the clique
@@ -723,7 +745,7 @@ def _get_letters(signifs: dict[str, bool]) -> dict[str, str]:
                     clique.add(k)
 
         # Assign current letter to all clique members
-        letter = chr(ord("a") + current_letter)
+        letter = token(current_letter)
         for member in clique:
             letters[member].add(letter)
 
@@ -739,11 +761,11 @@ def _get_letters(signifs: dict[str, bool]) -> dict[str, str]:
     # Ensure every group has at least one letter
     for i in range(n):
         if not letters[i]:
-            letters[i].add(chr(ord("a") + current_letter))
+            letters[i].add(token(current_letter))
             current_letter += 1
 
     # Convert sets to sorted strings
-    return {groups[i]: "".join(sorted(letters[i])) for i in range(n)}
+    return {ordered_groups[i]: "".join(sorted(letters[i])) for i in range(n)}
 
 
 def posthoc(
@@ -795,14 +817,16 @@ def posthoc(
         dprime0 = 0.0
         test_type = "zero"
     elif test == "base":
+        if not isinstance(base, Integral) or isinstance(base, bool) or not 1 <= base <= n:
+            raise ValueError("base must identify an existing group")
         dprime0 = data[base - 1].dprime  # 1-indexed
         test_type = "base"
     else:
         dprime0 = 0.0
         test_type = test
 
-    posthoc_results = []
-    stat_values = []
+    posthoc_results: list[dict] = []
+    stat_values: list[float] = []
 
     if test_type in ["pairwise", "base"]:
         # Pairwise or Dunnett-style comparisons
@@ -814,41 +838,21 @@ def posthoc(
             pairs = [(base - 1, j) for j in range(n) if j != base - 1]
 
         for i, j in pairs:
-            diff = data[i].dprime - data[j].dprime
+            diff = data[j].dprime - data[i].dprime
             se_diff = np.sqrt(data[i].se_dprime**2 + data[j].se_dprime**2)
 
             if statistic == "likelihood":
-                # Likelihood ratio for pairwise test
-                # Fit common model to just these two groups
-                sub_correct = [data[i].correct, data[j].correct]
-                sub_total = [data[i].total, data[j].total]
-                sub_protocol = [data[i].protocol, data[j].protocol]
-                sub_data = dprime_table(sub_correct, sub_total, sub_protocol)
-
-                # NLL under null (common d-prime)
-                nll_0 = optimize.minimize_scalar(
-                    lambda dp: _dprime_nll(dp, sub_data),
-                    bounds=(0, 10),
-                    method="bounded",
-                ).fun
-
-                # NLL under alternative (separate d-primes)
-                # Use safe log-likelihood to handle perfect scores
-                nll_i = -_safe_binomial_loglik(
-                    data[i].correct, data[i].total, data[i].p_hat
-                )
-                nll_j = -_safe_binomial_loglik(
-                    data[j].correct, data[j].total, data[j].p_hat
-                )
-                nll_alt = nll_i + nll_j
-
-                LR = -2 * (nll_alt - nll_0)
-                stat = np.sign(diff) * np.sqrt(abs(LR))
+                sub_data = [data[i], data[j]]
+                _, _, nll_0 = _dprime_estim(sub_data)
+                assert nll_0 is not None
+                nll_alt = -sum(_safe_binomial_loglik(row.correct, row.total, row.p_hat)
+                               for row in sub_data)
+                stat = float(np.sign(diff) * np.sqrt(max(0.0, 2 * (nll_0 - nll_alt))))
             else:
                 stat = diff / se_diff if np.isfinite(se_diff) else np.nan
 
             stat_values.append(stat)
-            name = f"group{i+1} - group{j+1}"
+            name = f"group{j+1} - group{i+1}"
             posthoc_results.append({
                 "name": name,
                 "estimate": diff,
@@ -857,36 +861,49 @@ def posthoc(
             })
 
     else:
-        # Compare each group to dprime0 (common, zero, or value)
-        for i in range(n):
-            diff = data[i].dprime - dprime0
-            se = data[i].se_dprime
+        if test_type == "common":
+            if n < 2:
+                raise ValueError("At least two groups are required for test='common'")
+            _, _, common_nll = _dprime_estim(data)
+            assert common_nll is not None
+        if dprime0 < 0 or not np.isfinite(dprime0):
+            raise ValueError("The comparison d-prime must be finite and nonnegative")
 
-            if statistic == "likelihood" and test_type == "common":
-                # Compare to common d-prime using likelihood
-                sub_data = [data[i]]
-                d_common = result.d_prime
-                nll_0 = _dprime_nll(d_common, sub_data)
-                nll_alt = _dprime_nll(data[i].dprime, sub_data)
-                LR = -2 * (nll_alt - nll_0)
-                stat = np.sign(diff) * np.sqrt(abs(LR))
+        for i, row in enumerate(data):
+            se = row.se_dprime
+            if test_type == "common":
+                rest_dprime, rest_se, rest_nll = _dprime_estim(data[:i] + data[i + 1:])
+                diff = row.dprime - rest_dprime
+                if statistic == "likelihood":
+                    assert rest_nll is not None and common_nll is not None
+                    group_ll = _safe_binomial_loglik(row.correct, row.total, row.p_hat)
+                    lr = 2 * (common_nll - rest_nll + group_ll)
+                    stat = float(np.sign(diff) * np.sqrt(max(0.0, lr)))
+                else:
+                    se_diff = np.hypot(se, rest_se)
+                    stat = float(diff / se_diff) if se_diff > 0 else np.nan
             else:
-                stat = diff / se if np.isfinite(se) else np.nan
-
-            stat_values.append(stat)
+                diff = row.dprime - dprime0
+                if statistic == "likelihood":
+                    pc0 = float(psy_fun(dprime0, row.protocol).item())
+                    group_ll = _safe_binomial_loglik(row.correct, row.total, row.p_hat)
+                    null_ll = _safe_binomial_loglik(row.correct, row.total, pc0)
+                    stat = float(np.sign(diff) * np.sqrt(max(0.0, 2 * (group_ll - null_ll))))
+                else:
+                    stat = diff / se if se > 0 else np.nan
+            stat_values.append(float(stat))
             posthoc_results.append({
                 "name": f"group{i+1}",
-                "estimate": data[i].dprime,
+                "estimate": row.dprime,
                 "se": se,
-                "stat_value": stat,
+                "stat_value": float(stat),
             })
 
-    # Compute p-values
-    pvals = np.array([normal_pvalue(s, alternative) for s in stat_values])
+    pvals = normal_pvalue(stat_values, alternative)
     adjusted_pvals = _p_adjust(pvals, padj_method)
 
     for i, res in enumerate(posthoc_results):
-        res["p_value"] = adjusted_pvals[i]
+        res["p_value"] = float(adjusted_pvals[i])
 
     # Generate letter display for pairwise comparisons
     letters = None

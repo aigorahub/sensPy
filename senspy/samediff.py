@@ -423,7 +423,7 @@ def samediff(
             ll_m = _ll_delta_inf(tau - eps, ss, ds)
             ll_0 = _ll_delta_inf(tau, ss, ds)
             hess = (ll_p - 2 * ll_0 + ll_m) / (eps ** 2)
-            if hess < 0:
+            if tau > eps and np.isfinite(hess) and hess < 0:
                 vcov_mat[0, 0] = -1 / hess
                 se[0] = np.sqrt(vcov_mat[0, 0])
 
@@ -465,7 +465,7 @@ def samediff(
             ll_m = _ll_delta_inf(tau - eps, ss, ds)
             ll_0 = _ll_delta_inf(tau, ss, ds)
             hess = (ll_p - 2 * ll_0 + ll_m) / (eps ** 2)
-            if hess < 0:
+            if tau > eps and np.isfinite(hess) and hess < 0:
                 vcov_mat[0, 0] = -1 / hess
                 se[0] = np.sqrt(vcov_mat[0, 0])
 
@@ -495,7 +495,7 @@ def samediff(
             ll_m = _ll_samediff(tau - eps, 0.0, ss, ds, sd, dd)
             ll_0 = _ll_samediff(tau, 0.0, ss, ds, sd, dd)
             hess = (ll_p - 2 * ll_0 + ll_m) / (eps ** 2)
-            if hess < 0:
+            if tau > eps and np.isfinite(hess) and hess < 0:
                 vcov_mat[0, 0] = -1 / hess
                 se[0] = np.sqrt(vcov_mat[0, 0])
 

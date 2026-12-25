@@ -18,11 +18,14 @@ degree of difference method with multiple response categories.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Literal
+from warnings import warn
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy import optimize
+from scipy.special import xlogy
 from scipy.stats import norm
 
 from senspy.utils.stats import normal_pvalue
@@ -245,11 +248,9 @@ def _dod_nll_internal(
     """
     prob = _par2prob_dod_internal(tau, d_prime)
 
-    if not np.all(np.isfinite(prob)) or np.any(prob <= 0):
+    if not np.all(np.isfinite(prob)) or np.any(prob < 0):
         return np.inf
-
-    nll = -np.sum(same * np.log(prob[0, :])) - np.sum(diff * np.log(prob[1, :]))
-    return nll
+    return float(-np.sum(xlogy(np.vstack([same, diff]), prob)))
 
 
 def _dod_nll_all(par: NDArray, same: NDArray, diff: NDArray) -> float:
@@ -285,7 +286,7 @@ def _init_tau(ncat: int = 4) -> NDArray:
 
 
 def _validate_dod_data(
-    same: ArrayLike, diff: ArrayLike, integer_tol: float = 1e-8
+    same: ArrayLike, diff: ArrayLike, integer_tol: float = 1e-8, *, drop_empty: bool = True
 ) -> tuple[NDArray, NDArray]:
     """Validate and clean DOD data.
 
@@ -321,10 +322,11 @@ def _validate_dod_data(
     # Remove empty categories (where both same and diff are 0)
     total = same + diff
     mask = total > 0
-    same = same[mask]
-    diff = diff[mask]
+    if drop_empty:
+        same = same[mask]
+        diff = diff[mask]
 
-    if len(same) < 2:
+    if np.count_nonzero(mask) < 2:
         raise ValueError("Need counts in more than one response category")
 
     # Check for near-integer values
@@ -427,7 +429,7 @@ def optimal_tau(
             vcov = np.linalg.inv(h)
             if not np.all(np.isfinite(vcov)):
                 return np.inf
-            return np.sqrt(vcov[-1, -1])
+            return np.sqrt(vcov[-1, -1]) if vcov[-1, -1] > 0 else np.inf
         except (np.linalg.LinAlgError, ValueError):
             return np.inf
 
@@ -466,7 +468,11 @@ def optimal_tau(
         "LR_max": lr_max_obj,
         "se_min": se_min_obj,
     }
-    objfun = obj_funcs[method]
+    unidentified_se = method == "se_min" and d_prime == 0
+    if unidentified_se and do_warn:
+        warn("Standard error at d_prime=0 is undefined; using equal-probability thresholds",
+             stacklevel=2)
+    objfun = equi_prob_obj if unidentified_se else obj_funcs[method]
 
     # Get starting values
     if tau_start is not None:
@@ -603,7 +609,7 @@ def dod_fit(
 
     # Validate data
     if control.test_args:
-        same, diff = _validate_dod_data(same, diff, control.integer_tol)
+        same, diff = _validate_dod_data(same, diff, control.integer_tol, drop_empty=tau is None)
     else:
         same = np.asarray(same, dtype=float)
         diff = np.asarray(diff, dtype=float)
@@ -655,61 +661,50 @@ def dod_fit(
 
             case = "d_prime"
 
-        # Optimization - use small positive lower bound to avoid numerical issues
+        threshold_count = 0 if case == "d_prime" else nlev - 1
+        increments = start.copy()
+        increments[:threshold_count] = np.diff(start[:threshold_count], prepend=0.)
+
+        def decode(parameters: NDArray) -> NDArray:
+            result = parameters.copy()
+            result[:threshold_count] = np.cumsum(parameters[:threshold_count])
+            return result
+
         result = optimize.minimize(
-            objfun,
-            start,
+            lambda par: objfun(decode(par)),
+            increments,
             method="L-BFGS-B",
-            bounds=[(1e-6, None)] * len(start),
-            options=control.opt_options,
+            bounds=[(1e-8, None)] * threshold_count + [(0., None)] * (
+                len(start) - threshold_count
+            ),
+            options={"ftol": 1e-13, **control.opt_options},
         )
 
-        par = result.x
+        par = decode(result.x)
         convergence = 0 if result.success else result.status
 
-        # Compute gradient and Hessian if requested
-        if np.all(par > 1e-2) and control.get_grad:
-            gradient = _numerical_gradient(objfun, par)
-
-            if not np.all(np.isfinite(gradient)):
+        if np.all(result.x > 1e-2):
+            if control.get_grad:
+                gradient = _numerical_gradient(objfun, par)
                 if control.do_warn:
-                    import warnings
+                    if not np.all(np.isfinite(gradient)):
+                        warn("Cannot assess convergence: non-finite gradient", stacklevel=2)
+                    elif np.max(np.abs(gradient)) > control.grad_tol:
+                        warn(
+                            f"Estimation failed with max(gradient) = {np.max(np.abs(gradient)):.2g} "
+                            f"(grad_tol = {control.grad_tol:.2g})", stacklevel=2
+                        )
 
-                    warnings.warn("Cannot assess convergence: non-finite gradient")
-            else:
-                if np.max(np.abs(gradient)) > control.grad_tol and control.do_warn:
-                    import warnings
-
-                    warnings.warn(
-                        f"Estimation failed with max(gradient) = {np.max(np.abs(gradient)):.2g} "
-                        f"(grad_tol = {control.grad_tol:.2g})"
-                    )
-
-                if control.get_vcov:
-                    try:
-                        hessian = _numerical_hessian(objfun, par)
-                        if not np.all(np.isfinite(hessian)):
-                            if control.do_warn:
-                                import warnings
-
-                                warnings.warn("unable to compute Hessian")
-                        else:
-                            # Check positive definiteness via Cholesky
-                            try:
-                                np.linalg.cholesky(hessian)
-                                vcov = np.linalg.inv(hessian)
-                            except np.linalg.LinAlgError:
-                                if control.do_warn:
-                                    import warnings
-
-                                    warnings.warn(
-                                        "Model is ill-defined and may not have converged"
-                                    )
-                    except Exception:
-                        if control.do_warn:
-                            import warnings
-
-                            warnings.warn("unable to compute Hessian")
+            if control.get_vcov:
+                hessian = _numerical_hessian(objfun, par)
+                try:
+                    if not np.all(np.isfinite(hessian)):
+                        raise np.linalg.LinAlgError("Non-finite Hessian")
+                    np.linalg.cholesky(hessian)
+                    vcov = np.linalg.inv(hessian)
+                except np.linalg.LinAlgError:
+                    if control.do_warn:
+                        warn("Model is ill-defined and covariance is unavailable", stacklevel=2)
 
         # Extract parameters based on case
         if case == "both":
@@ -752,6 +747,8 @@ def _profile_ci_dod(
     fit: DODFitResult,
     level: float = 0.95,
     tol_d_prime: float = 1e-3,
+    *,
+    do_warn: bool = True,
 ) -> tuple[float, float]:
     """Compute profile likelihood confidence interval for d-prime."""
     ctrl = DODControl(get_vcov=False, get_grad=False, do_warn=False, test_args=False)
@@ -762,7 +759,9 @@ def _profile_ci_dod(
     log_lik_max = fit.log_lik
 
     if not np.isfinite(mle):
-        return (np.nan, np.nan)
+        if do_warn:
+            warn("Cannot compute DOD profile interval for a non-finite estimate", stacklevel=2)
+        return (np.nan, np.inf if mle == np.inf else np.nan)
 
     def lroot_fun(d_prime_val, target):
         """Profile likelihood root statistic minus target."""
@@ -786,7 +785,9 @@ def _profile_ci_dod(
                 result = optimize.brentq(lroot_fun, 0, mle, args=(lim,))
                 lower = result
             except ValueError:
-                lower = 0.0
+                if do_warn:
+                    warn("Cannot bracket lower DOD profile confidence bound", stacklevel=2)
+                lower = np.nan
 
     # Find upper bound
     if mle == np.inf:
@@ -808,6 +809,8 @@ def _profile_ci_dod(
                 except ValueError:
                     upper = np.nan
 
+    if np.isnan(upper) and do_warn:
+        warn("Cannot bracket upper DOD profile confidence bound", stacklevel=2)
     return (lower, upper)
 
 
@@ -847,6 +850,12 @@ def dod(
     The Degree-of-Difference (DOD) model is a Thurstonian model for sensory
     discrimination where assessors rate the degree of difference between
     pairs of samples on an ordinal scale.
+
+    The Pearson statistic compares fitted counts under the alternative
+    and null models. It agrees with the observed-count Pearson statistic
+    for two categories. For more categories it is a fitted-model
+    divergence with one degree of freedom under regular interior
+    conditions. Use likelihood at the boundary d_prime0 = 0.
 
     Parameters
     ----------
@@ -939,7 +948,7 @@ def dod(
         conf_int = _wald_ci_dod(fit, conf_level)
         conf_method = "Wald"
     else:
-        conf_int = _profile_ci_dod(same_arr, diff_arr, fit, conf_level)
+        conf_int = _profile_ci_dod(same_arr, diff_arr, fit, conf_level, do_warn=control.do_warn)
         conf_method = "profile likelihood"
 
     # Compute test statistic and p-value
@@ -1010,8 +1019,12 @@ def dod(
                 [[np.sum(same_arr)], [np.sum(diff_arr)]]
             )
 
-            X2 = np.sum((freq - freq0) ** 2 / freq0)
-            stat_value = np.sign(fit.d_prime - d_prime0) * np.sqrt(X2)
+            difference = freq - freq0
+            nonzero = difference != 0
+            with np.errstate(divide="ignore"):
+                divergence = np.sum(difference[nonzero] ** 2 / freq0[nonzero])
+            direction = np.sign(fit.d_prime - d_prime0)
+            stat_value = 0.0 if direction == 0 else direction * np.sqrt(divergence)
             p_value = normal_pvalue(stat_value, alternative)
 
     return DODResult(
@@ -1121,7 +1134,7 @@ def dod_sim(
         tau = np.asarray(tau, dtype=float)
 
     # Handle sample size
-    if isinstance(sample_size, int):
+    if isinstance(sample_size, Integral):
         size_same = size_diff = sample_size
     else:
         size_same, size_diff = sample_size
@@ -1263,7 +1276,7 @@ def dod_power(
         raise ValueError("d_primeA must be a finite non-negative number")
     if not (isinstance(d_prime0, (int, float)) and d_prime0 >= 0 and np.isfinite(d_prime0)):
         raise ValueError("d_prime0 must be a finite non-negative number")
-    if nsim <= 0 or not isinstance(nsim, (int, float)):
+    if not isinstance(nsim, (Integral, float)) or nsim <= 0:
         raise ValueError("nsim must be a positive number")
     if not (0 <= alpha <= 1):
         raise ValueError("alpha must be between 0 and 1")
@@ -1271,7 +1284,7 @@ def dod_power(
     nsim = int(round(nsim))
 
     # Handle sample size
-    if isinstance(sample_size, int):
+    if isinstance(sample_size, Integral):
         size = (sample_size, sample_size)
     else:
         size = (int(round(sample_size[0])), int(round(sample_size[1])))

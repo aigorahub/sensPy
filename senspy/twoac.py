@@ -7,11 +7,11 @@ Data format: (count_A, count_no_preference, count_B)
 """
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy import interpolate, optimize, stats
+from scipy import optimize, special, stats
 
 from senspy.utils import normal_pvalue
 
@@ -136,15 +136,36 @@ def _nll_2ac(tau: float, d_prime: float, data: np.ndarray) -> float:
     float
         Negative log-likelihood.
     """
-    sqrt2 = np.sqrt(2)
-    p1 = stats.norm.cdf(-tau, loc=d_prime, scale=sqrt2)
-    p12 = stats.norm.cdf(tau, loc=d_prime, scale=sqrt2)
-    prob = np.array([p1, p12 - p1, 1 - p12])
+    if tau < 0:
+        return np.inf
+    observed = data > 0
+    return float(-np.dot(data[observed], _log_prob_2ac(tau, d_prime)[observed]))
 
-    # Avoid log(0)
-    prob = np.maximum(prob, 1e-300)
 
-    return -np.sum(data * np.log(prob))
+def _log_prob_2ac(tau: float, d_prime: float) -> np.ndarray:
+    lower = (-tau - d_prime) / np.sqrt(2)
+    upper = (tau - d_prime) / np.sqrt(2)
+    log_left = special.log_ndtr(lower)
+    log_right = special.log_ndtr(-upper)
+    if lower >= 0:
+        big, small = special.log_ndtr(-lower), log_right
+    else:
+        big, small = special.log_ndtr(upper), log_left
+    log_mid = -np.inf if small == big else big + np.log(-np.expm1(small - big))
+    return np.array([log_left, log_mid, log_right])
+
+
+def _profile_nll_2ac(data: np.ndarray, d_prime: float) -> float:
+    if data[1] == 0:
+        return _nll_2ac(0, d_prime, data)
+    if data[0] == 0 and data[2] == 0:
+        return 0.0
+    fit = optimize.minimize_scalar(
+        lambda tau: _nll_2ac(tau, d_prime, data),
+        bounds=(0, max(10, abs(d_prime) + 8)),
+        method="bounded",
+    )
+    return float(fit.fun)
 
 
 def _estimate_2ac(data: np.ndarray, compute_vcov: bool = True) -> dict:
@@ -292,32 +313,9 @@ def _lr_test_2ac(
     d_prime_hat = est["coefficients"][1, 0]
     log_lik_max = est["log_likelihood"]
 
-    # Compute log-likelihood under null (d' = d_prime_0)
-    # Need to optimize over tau
-    def nll_tau(tau):
-        return _nll_2ac(tau, d_prime_0, x)
-
-    # Handle special cases based on data pattern
-    if x[1] == 0 and x[0] > 0 and x[2] > 0:
-        # Case 6: x2 = 0, optimize tau
-        result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-        nll_0 = result.fun
-    elif x[1] == 0:
-        # Cases 1, 3 with x2 = 0
-        nll_0 = nll_tau(0)
-    elif x[0] == 0 and x[2] == 0:
-        # Case 2: x1 = x3 = 0, x2 > 0
-        nll_0 = 0  # Perfect fit under null
-    else:
-        # General case: optimize tau
-        result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-        nll_0 = result.fun
-
-    # Signed likelihood root statistic
-    lr_stat = 2 * (log_lik_max + nll_0)
-    if lr_stat < 0:
-        lr_stat = 0  # Numerical precision issue
-    lroot = np.sign(d_prime_hat - d_prime_0) * np.sqrt(lr_stat)
+    nll_0 = _profile_nll_2ac(x, d_prime_0)
+    lr_stat = max(0.0, 2 * (log_lik_max + nll_0))
+    lroot = 0.0 if lr_stat == 0 else np.sign(d_prime_hat - d_prime_0) * np.sqrt(lr_stat)
 
     # P-value based on alternative
     if alternative == "greater":
@@ -371,57 +369,30 @@ def _profile_confint_2ac(
     np.ndarray
         Confidence interval [lower, upper].
     """
-    # Determine search range using SE if available
-    if se_d_prime is not None and np.isfinite(se_d_prime) and se_d_prime > 0:
-        d_range = [d_prime_hat - 4 * se_d_prime, d_prime_hat + 4 * se_d_prime]
-    else:
-        # Default range
-        d_range = [d_prime_hat - 3, d_prime_hat + 3]
-
-    # Profile likelihood
-    d_seq = np.linspace(d_range[0], d_range[1], n_steps)
-    nll_profile = np.zeros(n_steps)
-
-    for i, d in enumerate(d_seq):
-        # Optimize tau for each d-prime
-        def nll_tau(tau, d_val=d):
-            return _nll_2ac(tau, d_val, data)
-
-        result = optimize.minimize_scalar(nll_tau, bounds=(1e-10, 10), method="bounded")
-        nll_profile[i] = result.fun
-
-    # Signed likelihood root statistic
-    lroot = np.sign(d_prime_hat - d_seq) * np.sqrt(np.maximum(0, 2 * (log_lik_max + nll_profile)))
-
-    # Find CI by interpolation
-    # Sort by lroot for interpolation (lroot should be monotonically decreasing with d_seq)
-    try:
-        # Sort by lroot value
-        idx = np.argsort(lroot)
-        lroot_sorted = lroot[idx]
-        d_sorted = d_seq[idx]
-
-        # Cutoff values for the CI
-        alpha = (1 - level) / 2
-        lower_cutoff = stats.norm.ppf(alpha)  # negative value
-        upper_cutoff = stats.norm.ppf(1 - alpha)  # positive value
-
-        # Interpolate: given lroot value, find d_prime
-        spline = interpolate.interp1d(lroot_sorted, d_sorted, kind="linear", fill_value="extrapolate")
-
-        # Lower bound: where lroot = lower_cutoff (negative, so smaller d_prime)
-        # Upper bound: where lroot = upper_cutoff (positive, so larger d_prime)
-        lower = float(spline(lower_cutoff))
-        upper = float(spline(upper_cutoff))
-
-        # Ensure lower < upper
-        if lower > upper:
-            lower, upper = upper, lower
-
-        return np.array([lower, upper])
-    except (ValueError, RuntimeError, IndexError) as e:
-        warnings.warn(f"Profile CI interpolation failed: {e}")
+    if not np.isfinite(d_prime_hat):
         return np.array([np.nan, np.nan])
+    cutoff = float(stats.chi2.ppf(level, 1))
+
+    def objective(d_prime: float) -> float:
+        return 2 * (log_lik_max + _profile_nll_2ac(data, d_prime)) - cutoff
+
+    initial_step = se_d_prime if se_d_prime is not None and se_d_prime > 0 else 1.
+    if not np.isfinite(initial_step):
+        initial_step = 1.
+    limits = []
+    for side in (-1, 1):
+        step = initial_step
+        for _ in range(max(1, min(n_steps, 16))):
+            end = d_prime_hat + side * step
+            if objective(end) >= 0:
+                lo, hi = sorted((d_prime_hat, end))
+                limits.append(float(optimize.brentq(objective, lo, hi)))
+                break
+            step *= 2
+        else:
+            warnings.warn("Could not bracket a 2-AC profile interval endpoint", stacklevel=2)
+            limits.append(np.nan)
+    return np.asarray(limits)
 
 
 def twoac(

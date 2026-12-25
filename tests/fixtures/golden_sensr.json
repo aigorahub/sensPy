@@ -705,8 +705,8 @@
         "size": 50,
         "tol": 0
       },
-      "power": 0.8645723,
-      "actual_alpha": 0.04960103,
+      "power": 0.8645722574392395,
+      "actual_alpha": 0.0532475220374902,
       "samples": 1326,
       "p": [0.1981, 0.2457, 0.5562]
     },
@@ -717,8 +717,8 @@
         "size": 50,
         "tol": 1e-5
       },
-      "power": 0.8645687,
-      "actual_alpha": 0.04959461,
+      "power": 0.8645687442080157,
+      "actual_alpha": 0.0532475220374902,
       "samples": 1326,
       "discarded": 795,
       "kept": 531
@@ -876,10 +876,10 @@
         "protocol": ["triangle", "duotrio", "twoAFC"],
         "statistic": "likelihood"
       },
-      "d_prime": 0.35844864684,
-      "stat_value": 29.5019579403,
+      "d_prime": 0.3584486325563226,
+      "stat_value": 28.50028459239279,
       "df": 2,
-      "p_value": 3.9240201659e-07
+      "p_value": 6.475030738039648e-07
     }
   }
 }

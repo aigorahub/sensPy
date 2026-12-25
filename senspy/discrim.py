@@ -271,7 +271,7 @@ def discrim(
     if stat_type == Statistic.EXACT:
         # Exact binomial test
         if test_lower == "difference":
-            p_value = 1 - stats.binom.cdf(correct - 1, total, pc0)
+            p_value = stats.binom.sf(correct - 1, total, pc0)
         else:
             p_value = stats.binom.cdf(correct, total, pc0)
 
