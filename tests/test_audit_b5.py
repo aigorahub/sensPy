@@ -101,3 +101,123 @@ def test_samediff_power_is_undefined_when_all_fits_fail(monkeypatch):
 
     monkeypatch.setattr(protocol_power, "samediff", failing_fit)
     assert np.isnan(protocol_power.samediff_power(n=3))
+
+
+def test_exact_cutoff_checks_alpha_without_inflation():
+    options = dict(pd_a=1.0, p_guess=0.5, target_power=0.9)
+    for statistic in ("exact", "stable_exact"):
+        assert discrim_sample_size(**options, alpha=0.125, statistic=statistic) == 3
+        assert discrim_sample_size(
+            **options, alpha=np.nextafter(0.125, 0), statistic=statistic
+        ) == 4
+    n = discrim_sample_size(pd_a=0.5, p_guess=0, target_power=0.9)
+    assert discrim_power(0.5, n, p_guess=0) >= 0.9
+    assert discrim_power(0.5, n - 1, p_guess=0) < 0.9
+
+
+def test_perfect_posthoc_and_holm_with_missing_tests():
+    fit = dprime_compare([10, 10], [10, 10], ["twoAFC"] * 2)
+    for comparison in ("pairwise", "common"):
+        for row in posthoc(fit, test=comparison).posthoc:
+            assert row["stat_value"] == 0 and row["p_value"] == 1
+    assert np.isnan(posthoc(fit).posthoc[0]["estimate"])
+    assert np.isnan(posthoc(fit, statistic="Wald").posthoc[0]["p_value"])
+    assert posthoc(fit, test=np.int64(1)).test == "value"
+    with pytest.raises(ValueError, match="Unknown posthoc statistic"):
+        posthoc(fit, statistic="typo")
+    for invalid in (False, "typo"):
+        with pytest.raises(ValueError, match="Unknown posthoc test"):
+            posthoc(fit, test=invalid)
+    assert_allclose(_p_adjust([0.01, np.nan, 0.04]), [0.02, np.nan, 0.04])
+
+
+def test_cld_uses_numeric_order_and_distinct_labels_beyond_26_groups():
+    from itertools import combinations
+
+    from senspy.dprime_tests import _get_letters
+
+    groups = [f"group{i}" for i in range(1, 31)]
+    labels = _get_letters({f"{a} - {b}": True for a, b in combinations(groups, 2)})
+    assert list(labels) == groups
+    assert len(set(labels.values())) == 30
+    assert labels["group26"] == "z"
+    assert labels["group27"] == ".a"
+
+
+def test_negative_likelihood_ratio_warns_and_returns_zero(monkeypatch):
+    import senspy.dprime_tests as comparisons
+
+    monkeypatch.setattr(comparisons, "_dprime_estim", lambda *args: (1.0, 0.2, 100.0))
+    with pytest.warns(RuntimeWarning, match="fits worse"):
+        fit = dprime_test([6, 7], [10, 10], ["twoAFC"] * 2)
+    assert fit.stat_value == 0.0
+
+
+def test_2ac_small_threshold_profile_hits_both_likelihood_limits(monkeypatch):
+    from importlib import import_module
+
+    from scipy.stats import chi2
+
+    model = import_module("senspy.twoac")
+    counts = [100_000, 1, 100_000]
+    fit = twoac(counts)
+    assert 0 < fit.tau < 1e-5
+    assert np.all(np.isfinite(fit.vcov))
+    for d in fit.confint:
+        ratio = 2 * (model._profile_nll_2ac(np.asarray(counts), d) + fit.log_likelihood)
+        assert ratio == pytest.approx(chi2.ppf(.95, 1), abs=1e-7)
+    monkeypatch.setattr(model, "_compute_hessian_2ac", lambda *args: np.zeros((2, 2)))
+    no_cov = twoac(counts)
+    assert no_cov.vcov is None
+    assert_allclose(no_cov.confint, fit.confint, atol=1e-8)
+    monkeypatch.setattr(model, "_profile_nll_2ac", lambda *args: -fit.log_likelihood)
+    with pytest.warns(UserWarning, match="Could not bracket"):
+        assert np.all(np.isnan(twoac(counts).confint))
+
+
+def test_samediff_keeps_standard_errors_for_tiny_interior_tau():
+    from senspy import samediff
+
+    fit = samediff(100, 100_000_000, 50, 100_000_000)
+    assert 0 < fit.tau < 1e-5
+    assert np.all(np.isfinite([fit.se_tau, fit.se_delta]))
+
+
+def test_dod_narrow_categories_and_pearson_boundary():
+    from senspy import dod
+    from senspy.dod import DODControl, _pearson_divergence
+
+    fit = dod(
+        [600, 250, 1, 149], [450, 280, 1, 269], statistic="Wald",
+        control=DODControl(grad_tol=0.002),
+    )
+    assert 1e-8 < np.min(np.diff(fit.tau)) < .01
+    assert fit.se_d_prime == pytest.approx(.08645, abs=1e-5)
+    assert np.isfinite(fit.p_value)
+    assert _pearson_divergence(np.array([1, 0, 5]), np.array([2, 0, 4])) == .75
+    assert _pearson_divergence(np.array([1, 1, 5]), np.array([2, 0, 4])) == np.inf
+    with pytest.warns(UserWarning, match="Covariance unavailable"):
+        fit = dod([1, 9], [9, 1], statistic="Pearson")
+    assert fit.stat_value == 0.0
+    assert fit.p_value == 0.5
+
+
+@pytest.mark.parametrize("alternative", ["greater", "less", "two.sided"])
+def test_dod_power_counts_boundary_fits_and_warns_for_failed_fits(
+    monkeypatch, alternative
+):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    dod_module = import_module("senspy.dod")
+    fits = iter([
+        SimpleNamespace(convergence=0, vcov=None, d_prime=1e-9),
+        SimpleNamespace(convergence=1, vcov=np.eye(1), d_prime=5.0),
+    ])
+    monkeypatch.setattr(dod_module, "dod_fit", lambda *args, **kwargs: next(fits))
+    with pytest.warns(UserWarning, match="1 of 2 simulation fits could not be used"):
+        result = dod_power(0, nsim=2, method_tau="equi_prob", statistic="Wald",
+                           alternative=alternative, random_state=3)
+    assert result.n_used == 1
+    assert result.power == 0
+    assert result.se_power == 0

@@ -183,8 +183,9 @@ class DiscrimResult:
             null = f"pd = {self.pd0:g}"
         else:
             null = f"d-prime = {self.d_prime0 or 0.0:g}"
+        protocol = f"double {self.method.value}" if self.double else self.method.value
         lines = [
-            f"Discrimination Analysis ({self.method.value})",
+            f"Discrimination Analysis ({protocol})",
             "=" * 45,
             f"Data: {self.correct} correct out of {self.total} trials",
             "",
@@ -244,6 +245,7 @@ class RescaleResult:
     se_pc: float | NDArray[np.floating] | None = None
     se_pd: float | NDArray[np.floating] | None = None
     se_d_prime: float | NDArray[np.floating] | None = None
+    double: bool = False
 
     @property
     def coefficients(self) -> dict[str, float | NDArray[np.floating]]:
@@ -266,6 +268,6 @@ class RescaleResult:
     def __str__(self) -> str:
         """Return a brief string representation."""
         return (
-            f"RescaleResult(method={self.method.value!r}, "
+            f"RescaleResult(method={self.method.value!r}, double={self.double}, "
             f"pc={self.pc}, pd={self.pd}, d_prime={self.d_prime})"
         )

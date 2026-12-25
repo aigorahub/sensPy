@@ -13,7 +13,7 @@ potentially using different protocols (triangle, duotrio, etc.).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Literal
 from warnings import warn
 
@@ -460,8 +460,11 @@ def dprime_test(
     # Validate
     if not 0 < conf_level < 1:
         raise ValueError("conf_level must be between 0 and 1")
-    if dprime0 < 0:
-        raise ValueError("dprime0 must be non-negative")
+    if not np.isfinite(dprime0) or dprime0 < 0:
+        raise ValueError("dprime0 must be finite and non-negative")
+    if statistic.lower() not in ("likelihood", "wald"):
+        raise ValueError(f"Unknown statistic: {statistic!r}")
+    statistic = "Wald" if statistic.lower() == "wald" else "likelihood"
     if np.isclose(dprime0, 0.0) and alternative not in ["difference", "greater"]:
         raise ValueError(
             "'alternative' has to be 'difference'/'greater' if 'dprime0' is 0"
@@ -679,15 +682,12 @@ def _p_adjust(pvals: NDArray, method: str = "holm") -> NDArray:
     elif method == "bonferroni":
         return np.asarray(np.minimum(pvals * n, 1.0), dtype=float)
     elif method == "holm":
-        # Holm-Bonferroni method
-        order = np.argsort(pvals)
-        ranks = np.argsort(order)
-        adjusted = np.minimum(pvals * (n - ranks), 1.0)
-        # Ensure monotonicity
-        sorted_adj = adjusted[order]
-        for i in range(1, n):
-            sorted_adj[i] = max(sorted_adj[i], sorted_adj[i - 1])
-        return np.asarray(sorted_adj[np.argsort(order)], dtype=float)
+        observed = np.flatnonzero(~np.isnan(pvals))
+        order = observed[np.argsort(pvals[observed])]
+        adjusted = np.full_like(pvals, np.nan)
+        scaled = pvals[order] * np.arange(len(order), 0, -1)
+        adjusted[order] = np.minimum(np.maximum.accumulate(scaled), 1.0)
+        return adjusted
     else:
         raise ValueError(f"Unknown adjustment method: {method}")
 
@@ -821,11 +821,14 @@ def posthoc(
     PosthocResult
         Post-hoc comparison results.
     """
+    if statistic.lower() not in ("likelihood", "wald"):
+        raise ValueError(f"Unknown posthoc statistic: {statistic!r}")
+    statistic = "Wald" if statistic.lower() == "wald" else "likelihood"
     data = result.data
     n = len(data)
 
     # Determine dprime0 for testing
-    if isinstance(test, (int, float)) and not isinstance(test, bool):
+    if isinstance(test, Real) and not isinstance(test, (bool, np.bool_)):
         dprime0 = float(test)
         test_type = "value"
     elif test == "zero":
@@ -846,6 +849,12 @@ def posthoc(
     else:
         raise ValueError(f"Unknown posthoc test: {test!r}")
 
+    def contrast(left: float, right: float) -> float:
+        return np.nan if left == right and not np.isfinite(left) else left - right
+
+    def signed_root(lr: float, delta: float) -> float:
+        return 0.0 if lr <= 0 or delta == 0 else float(np.sign(delta) * np.sqrt(lr))
+
     posthoc_results: list[dict] = []
     stat_values: list[float] = []
 
@@ -859,7 +868,7 @@ def posthoc(
             pairs = [(base - 1, j) for j in range(n) if j != base - 1]
 
         for i, j in pairs:
-            diff = data[j].dprime - data[i].dprime
+            diff = contrast(data[j].dprime, data[i].dprime)
             se_diff = np.sqrt(data[i].se_dprime ** 2 + data[j].se_dprime ** 2)
 
             if statistic == "likelihood":
@@ -870,9 +879,11 @@ def posthoc(
                     _safe_binomial_loglik(row.correct, row.total, row.p_hat)
                     for row in sub_data
                 )
-                stat = float(np.sign(diff) * np.sqrt(max(0.0, 2 * (nll_0 - nll_alt))))
+                stat = signed_root(2 * (nll_0 - nll_alt), diff)
             else:
-                stat = diff / se_diff if np.isfinite(se_diff) else np.nan
+                stat = (
+                    diff / se_diff if np.isfinite(se_diff) and se_diff > 0 else np.nan
+                )
 
             stat_values.append(stat)
             name = f"group{j + 1} - group{i + 1}"
@@ -898,12 +909,12 @@ def posthoc(
             se = row.se_dprime
             if test_type == "common":
                 rest_dprime, rest_se, rest_nll = _dprime_estim(data[:i] + data[i + 1 :])
-                diff = row.dprime - rest_dprime
+                diff = contrast(row.dprime, rest_dprime)
                 if statistic == "likelihood":
                     assert rest_nll is not None and common_nll is not None
                     group_ll = _safe_binomial_loglik(row.correct, row.total, row.p_hat)
                     lr = 2 * (common_nll - rest_nll + group_ll)
-                    stat = float(np.sign(diff) * np.sqrt(max(0.0, lr)))
+                    stat = signed_root(lr, diff)
                 else:
                     se_diff = np.hypot(se, rest_se)
                     stat = float(diff / se_diff) if se_diff > 0 else np.nan
@@ -913,11 +924,9 @@ def posthoc(
                     pc0 = float(psy_fun(dprime0, row.protocol).item())
                     group_ll = _safe_binomial_loglik(row.correct, row.total, row.p_hat)
                     null_ll = _safe_binomial_loglik(row.correct, row.total, pc0)
-                    stat = float(
-                        np.sign(diff) * np.sqrt(max(0.0, 2 * (group_ll - null_ll)))
-                    )
+                    stat = signed_root(2 * (group_ll - null_ll), diff)
                 else:
-                    stat = diff / se if se > 0 else np.nan
+                    stat = 0.0 if diff == 0 else diff / se if se > 0 else np.nan
             stat_values.append(float(stat))
             posthoc_results.append(
                 {
@@ -936,7 +945,11 @@ def posthoc(
 
     # Generate letter display for pairwise comparisons
     letters = None
-    if test_type == "pairwise" and alternative == "two.sided":
+    if (
+        test_type == "pairwise"
+        and alternative == "two.sided"
+        and np.all(np.isfinite(pvals))
+    ):
         signifs = {res["name"]: res["p_value"] < alpha for res in posthoc_results}
         letters = _get_letters(signifs)
 

@@ -1,23 +1,21 @@
 """Additional tests for senspy.dod module to improve coverage."""
 
-import warnings
 
 import numpy as np
 import pytest
 
 from senspy.dod import (
     DODControl,
-    par2prob_dod,
     _init_tau,
-    _validate_dod_data,
-    _dod_null_tau_internal,
     _numerical_gradient,
     _numerical_hessian,
-    dod_fit,
+    _validate_dod_data,
     dod,
-    dod_sim,
+    dod_fit,
     dod_power,
+    dod_sim,
     optimal_tau,
+    par2prob_dod,
 )
 
 
@@ -251,22 +249,13 @@ class TestDodFunction:
         with pytest.raises(ValueError, match="Wilcoxon statistic only"):
             dod([20, 30], [10, 20], d_prime0=1.0, statistic="Wilcoxon")
 
-    def test_low_d_prime_warning(self):
-        """d_prime < 0.01 should warn about SE unavailability."""
-        # Create data where d_prime is near zero
-        same = [25, 25, 25, 25]
-        diff = [25, 25, 25, 25]
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            result = dod(same, diff)
-            # If d_prime < 0.01, a warning should be raised
-            if result.d_prime < 0.01:
-                warning_msgs = [str(warning.message) for warning in w]
-                assert any("d_prime < 0.01" in msg for msg in warning_msgs)
-
-
-class TestOptimalTau:
-    """Tests for optimal_tau function."""
+    def test_covariance_warning_at_parameter_boundary(self):
+        """Warn when the maximum is at the d-prime boundary."""
+        with pytest.warns(UserWarning, match="Covariance unavailable"):
+            result = dod([1, 9], [9, 1])
+        assert result.d_prime == 0
+        assert result.vcov is None
+        assert np.isnan(result.se_d_prime)
 
     def test_equi_prob_method(self):
         result = optimal_tau(d_prime=1.0, ncat=4, method="equi_prob")
@@ -437,7 +426,7 @@ class TestDodPower:
         with pytest.raises(ValueError, match="tau must be provided"):
             dod_power(d_primeA=1.5, method_tau="user_defined", nsim=10)
 
-    def test_negative_d_primeA_raises(self):
+    def test_negative_d_prime_a_raises(self):
         with pytest.raises(ValueError, match="d_primeA must be a finite"):
             dod_power(d_primeA=-1.0, nsim=10)
 
@@ -453,11 +442,11 @@ class TestDodPower:
         with pytest.raises(ValueError, match="alpha must be between"):
             dod_power(d_primeA=1.0, alpha=-0.1, nsim=10)
 
-    def test_greater_with_low_d_primeA_raises(self):
+    def test_greater_with_low_d_prime_a_raises(self):
         with pytest.raises(ValueError, match="Need d_primeA >= d_prime0"):
             dod_power(d_primeA=0.5, d_prime0=2.0, alternative="greater", nsim=10)
 
-    def test_less_with_high_d_primeA_raises(self):
+    def test_less_with_high_d_prime_a_raises(self):
         with pytest.raises(ValueError, match="Need d_primeA <= d_prime0"):
             dod_power(d_primeA=2.0, d_prime0=0.5, alternative="less", nsim=10)
 

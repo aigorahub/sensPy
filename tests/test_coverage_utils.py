@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from senspy.utils.stats import delimit, normal_pvalue, find_critical
+from senspy.utils.stats import delimit, find_critical, normal_pvalue
 from senspy.utils.stats import test_critical as _test_critical
 from senspy.utils.transforms import pc_to_pd, pd_to_pc, rescale
 
@@ -93,11 +93,13 @@ class TestFindCritical:
         assert xcr < 50
 
     def test_difference_with_pd0(self):
-        xcr = find_critical(sample_size=100, alpha=0.05, p0=1/3, pd0=0.2)
+        xcr = find_critical(sample_size=100, alpha=0.05, p0=1 / 3, pd0=0.2)
         assert isinstance(xcr, int)
 
     def test_similarity_with_pd0(self):
-        xcr = find_critical(sample_size=100, alpha=0.05, p0=1/3, pd0=0.5, test="similarity")
+        xcr = find_critical(
+            sample_size=100, alpha=0.05, p0=1 / 3, pd0=0.5, test="similarity"
+        )
         assert isinstance(xcr, int)
 
     def test_invalid_sample_size_raises(self):
@@ -116,9 +118,9 @@ class TestFindCritical:
         with pytest.raises(ValueError, match="alpha must be between"):
             find_critical(sample_size=100, alpha=1.0)
 
-    def test_invalid_p0_zero_raises(self):
-        with pytest.raises(ValueError, match="p0 must be between"):
-            find_critical(sample_size=100, p0=0.0)
+    def test_zero_guess_probability_exact_cutoffs(self):
+        assert find_critical(sample_size=100, p0=0.0) == 1
+        assert find_critical(sample_size=100, p0=0.0, test="similarity") == -1
 
     def test_invalid_pd0_raises(self):
         with pytest.raises(ValueError, match="pd0 must be between"):
@@ -129,11 +131,13 @@ class TestFindCritical:
             find_critical(sample_size=100, test="bogus")
 
     def test_small_sample_difference(self):
-        xcr = find_critical(sample_size=10, alpha=0.05, p0=1/3)
+        xcr = find_critical(sample_size=10, alpha=0.05, p0=1 / 3)
         assert isinstance(xcr, int)
 
     def test_small_sample_similarity(self):
-        xcr = find_critical(sample_size=10, alpha=0.05, p0=0.5, pd0=0.5, test="similarity")
+        xcr = find_critical(
+            sample_size=10, alpha=0.05, p0=0.5, pd0=0.5, test="similarity"
+        )
         assert isinstance(xcr, int)
 
 
@@ -143,29 +147,43 @@ class TestTestCritical:
     def test_difference_valid_critical(self):
         """test_critical should confirm the value from find_critical."""
         xcr = find_critical(sample_size=100, alpha=0.05, p0=0.5)
-        assert _test_critical(xcr, sample_size=100, p_correct=0.5, alpha=0.05, test="difference")
+        assert _test_critical(
+            xcr, sample_size=100, p_correct=0.5, alpha=0.05, test="difference"
+        )
 
     def test_difference_wrong_value(self):
         """A value that is not the critical value should return False."""
         xcr = find_critical(sample_size=100, alpha=0.05, p0=0.5)
-        assert not _test_critical(xcr + 5, sample_size=100, p_correct=0.5, alpha=0.05, test="difference")
+        assert not _test_critical(
+            xcr + 5, sample_size=100, p_correct=0.5, alpha=0.05, test="difference"
+        )
 
     def test_similarity_valid_critical(self):
         """test_critical should confirm similarity critical value."""
-        xcr = find_critical(sample_size=100, alpha=0.05, p0=1/3, pd0=0.3, test="similarity")
-        pc = 0.3 + (1/3) * (1 - 0.3)
-        assert _test_critical(xcr, sample_size=100, p_correct=pc, alpha=0.05, test="similarity")
+        xcr = find_critical(
+            sample_size=100, alpha=0.05, p0=1 / 3, pd0=0.3, test="similarity"
+        )
+        pc = 0.3 + (1 / 3) * (1 - 0.3)
+        assert _test_critical(
+            xcr, sample_size=100, p_correct=pc, alpha=0.05, test="similarity"
+        )
 
     def test_greater_alias(self):
         """'greater' should work same as 'difference'."""
         xcr = find_critical(sample_size=50, alpha=0.05, p0=0.5)
-        assert _test_critical(xcr, sample_size=50, p_correct=0.5, alpha=0.05, test="greater")
+        assert _test_critical(
+            xcr, sample_size=50, p_correct=0.5, alpha=0.05, test="greater"
+        )
 
     def test_less_alias(self):
         """'less' should work same as 'similarity'."""
-        xcr = find_critical(sample_size=50, alpha=0.05, p0=1/3, pd0=0.3, test="similarity")
-        pc = 0.3 + (1/3) * (1 - 0.3)
-        assert _test_critical(xcr, sample_size=50, p_correct=pc, alpha=0.05, test="less")
+        xcr = find_critical(
+            sample_size=50, alpha=0.05, p0=1 / 3, pd0=0.3, test="similarity"
+        )
+        pc = 0.3 + (1 / 3) * (1 - 0.3)
+        assert _test_critical(
+            xcr, sample_size=50, p_correct=pc, alpha=0.05, test="less"
+        )
 
     def test_invalid_test_raises(self):
         with pytest.raises(ValueError, match="Unknown test"):
@@ -189,7 +207,7 @@ class TestPcToPd:
         assert result[0] == 0.0
 
     def test_perfect(self):
-        result = pc_to_pd(1.0, p_guess=1/3)
+        result = pc_to_pd(1.0, p_guess=1 / 3)
         assert result[0] == pytest.approx(1.0)
 
     def test_invalid_p_guess_raises(self):
@@ -214,11 +232,11 @@ class TestPdToPc:
         assert result[0] == pytest.approx(0.8)
 
     def test_zero_pd(self):
-        result = pd_to_pc(0.0, p_guess=1/3)
-        assert result[0] == pytest.approx(1/3)
+        result = pd_to_pc(0.0, p_guess=1 / 3)
+        assert result[0] == pytest.approx(1 / 3)
 
     def test_one_pd(self):
-        result = pd_to_pc(1.0, p_guess=1/3)
+        result = pd_to_pc(1.0, p_guess=1 / 3)
         assert result[0] == pytest.approx(1.0)
 
     def test_invalid_p_guess_raises(self):

@@ -179,6 +179,12 @@ def rescale(
     protocol = parse_protocol(method)
     p_guess = get_link(protocol, double=double).p_guess
 
+    source = pc if pc is not None else pd if pd is not None else d_prime
+    scalar = np.ndim(source) == 0
+
+    def represent(values: NDArray[np.floating]) -> float | NDArray[np.floating]:
+        return float(values.item()) if scalar else values
+
     if pc is not None:
         pc_in = _probability_array(pc, "pc")
         pc_out = np.maximum(pc_in, p_guess)
@@ -197,10 +203,11 @@ def rescale(
         pd_out = pc_to_pd(pc_out, p_guess)
 
     result = RescaleResult(
-        pc=_scalar_if_single(pc_out),
-        pd=_scalar_if_single(pd_out),
-        d_prime=_scalar_if_single(d_prime_out),
+        pc=represent(pc_out),
+        pd=represent(pd_out),
+        d_prime=represent(d_prime_out),
         method=protocol,
+        double=double,
     )
     if se is None:
         return result
@@ -225,11 +232,7 @@ def rescale(
             where=(d_prime_out > 0) & (derivative > 0),
         )
 
-    result.se_pc = _scalar_if_single(se_pc)
-    result.se_pd = _scalar_if_single(se_pd)
-    result.se_d_prime = _scalar_if_single(se_d_prime)
+    result.se_pc = represent(se_pc)
+    result.se_pd = represent(se_pd)
+    result.se_d_prime = represent(se_d_prime)
     return result
-
-
-def _scalar_if_single(values: NDArray[np.floating]) -> float | NDArray[np.floating]:
-    return float(values.flat[0]) if values.size == 1 else values

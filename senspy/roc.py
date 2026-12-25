@@ -219,7 +219,7 @@ def auc(
     result_ci_alpha = None
 
     if se_d is not None:
-        tol = se_d * stats.norm.ppf(1 - ci_alpha / 2)
+        tol = se_d * stats.norm.isf(ci_alpha / 2)
         lower = float(stats.norm.cdf((d - tol) / scale_factor))
         upper = float(stats.norm.cdf((d + tol) / scale_factor))
         result_ci_alpha = ci_alpha
@@ -354,7 +354,7 @@ def roc(
 
     if se_d is not None:
         if se_type == "CI":
-            tol = se_d * stats.norm.ppf(1 - ci_alpha / 2)
+            tol = se_d * stats.norm.isf(ci_alpha / 2)
         else:  # SE
             tol = se_d
 

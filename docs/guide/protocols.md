@@ -103,7 +103,7 @@ fig = plot_psychometric_comparison(
 fig.show()
 ```
 
-At the same d-prime, protocols with lower guessing probability require higher discriminability to achieve the same proportion correct.
+Each protocol has its own relationship between d-prime and the proportion correct. Use its psychometric function to compare sensitivity or plan sample sizes. The guessing probability gives the proportion correct at chance.
 
 ## Protocol Selection Guidelines
 

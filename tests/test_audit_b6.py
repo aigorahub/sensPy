@@ -116,3 +116,69 @@ def test_plot_ranges_and_reference_lines():
     assert power.layout.shapes[1].y0 == 0.1
     sample = plot_sample_size_curve([0.9, 0.6, 0.8], [50, 20, 40], target_power=0.7)
     assert sample.layout.annotations[0].y == pytest.approx(30)
+
+
+@pytest.mark.parametrize("double", [False, True])
+@pytest.mark.parametrize("pc", [0.8, [0.8], [[0.8]], [0.8, 0.9]])
+def test_rescale_preserves_scalar_and_array_shapes(pc, double):
+    fit = rescale(pc=pc, se=.06, method="twoafc", double=double)
+    for value in (*fit.coefficients.values(), *fit.std_err.values()):
+        assert np.shape(value) == np.shape(pc)
+        assert isinstance(value, float if np.ndim(pc) == 0 else np.ndarray)
+    assert fit.double == double
+
+
+def test_beta_binomial_narrow_dtypes_and_small_dispersion():
+    for counts in ([130, 200, 235], [255, 255, 255]):
+        data = np.column_stack((counts, np.full(3, 255)))
+        def fit(dtype):
+            return betabin(data.astype(dtype), method="twoafc")
+        if counts[0] == 255:
+            with pytest.warns(UserWarning, match="boundary"):
+                narrow = fit(np.uint8)
+            with pytest.warns(UserWarning, match="boundary"):
+                wide = fit(np.int64)
+        else:
+            narrow, wide = fit(np.uint8), fit(np.int64)
+        assert narrow.coefficients == wide.coefficients
+        assert narrow.log_likelihood == wide.log_likelihood
+
+    counts = np.repeat([0, 1, 2], [3, 33, 91])
+    fit = betabin(np.column_stack((counts, np.full(127, 2))), method="twoafc")
+    assert fit.mu == pytest.approx(88 / 127, abs=1e-6)
+    assert fit.gamma == pytest.approx(1 / 1144, abs=3e-7)
+
+
+def test_uncorrected_beta_binomial_pc_uses_raw_mean_and_intervals():
+    with pytest.warns(UserWarning, match="boundary"):
+        boundary = betabin([[0, 10]] * 3, corrected=False).summary()
+    assert boundary.estimates["pc"] == boundary.estimates["mu"] == 0
+    fit = betabin([[0, 10], [2, 10], [8, 10]] * 15,
+                  corrected=False, method="twoafc", double=True).summary()
+    assert fit.double and "double twoafc" in str(fit)
+    assert fit.estimates["pc"] == fit.estimates["mu"]
+    assert fit.std_errors["pc"] == fit.std_errors["mu"]
+    assert fit.ci_lower["pc"] == fit.ci_lower["mu"]
+    assert fit.ci_upper["pc"] == fit.ci_upper["mu"]
+
+
+@pytest.mark.parametrize("n", [3, 41, 100])
+@pytest.mark.parametrize("level", [0.8, 0.95, 0.99])
+def test_score_has_exact_endpoints(n, level):
+    opts = dict(method="twoafc", statistic="score", conf_level=level)
+    assert discrim(0, n, **opts).confint(parameter="pc")[0] == 0
+    perfect = discrim(n, n, **opts)
+    assert perfect.confint(parameter="pc")[1] == 1
+    assert np.isposinf(perfect.confint()[1])
+
+
+def test_score_uses_true_extreme_null_and_handles_degenerate_null():
+    for d in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="finite"):
+            discrim(9, 10, statistic="score", d_prime0=d)
+    n = 10**9
+    pc0 = 0.5 + 0.5 * (1 - 1e-9)
+    fit = discrim(n, n, "twoafc", statistic="score", pd0=1 - 1e-9)
+    assert fit.statistic == pytest.approx((1 - pc0) / np.sqrt(pc0*(1-pc0) / n))
+    assert discrim(n, n, "twoafc", statistic="score", pd0=1).statistic == 0
+    assert np.isneginf(discrim(9, 10, "twoafc", statistic="score", pd0=1).statistic)

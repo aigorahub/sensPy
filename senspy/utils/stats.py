@@ -163,8 +163,8 @@ def find_critical(
         raise ValueError("sample_size must be a positive integer")
     if not 0 < alpha < 1:
         raise ValueError("alpha must be between 0 and 1 (exclusive)")
-    if not 0 < p0 < 1:
-        raise ValueError("p0 must be between 0 and 1 (exclusive)")
+    if not 0 <= p0 < 1:
+        raise ValueError("p0 must be in [0, 1)")
     if not 0 <= pd0 <= 1:
         raise ValueError("pd0 must be between 0 and 1 (inclusive)")
 
@@ -182,7 +182,6 @@ def binomial_cutoffs(
     """Bisect the inclusive binomial tails for one or more sample sizes."""
     if test not in {"difference", "similarity"}:
         raise ValueError(f"Unknown test: {test!r}")
-    alpha *= 1 + 4 * np.finfo(float).eps
     lower = np.full_like(sizes, -1)
     upper = sizes + 1
     active = upper - lower > 1
@@ -229,7 +228,6 @@ def test_critical(
     -----
     Corresponds to `test.crit()` in sensR's utils.R.
     """
-    alpha *= 1 + 4 * np.finfo(float).eps
     if test in ("difference", "greater"):
         # xcr is critical if P(X >= xcr) <= alpha and P(X >= xcr-1) > alpha
         p_at_xcr = stats.binom.sf(xcr - 1, sample_size, p_correct)

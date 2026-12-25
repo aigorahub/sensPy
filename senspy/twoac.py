@@ -172,6 +172,7 @@ def _profile_nll_2ac(data: np.ndarray, d_prime: float) -> float:
         lambda tau: _nll_2ac(tau, d_prime, data),
         bounds=(0, max(10, abs(d_prime) + 8)),
         method="bounded",
+        options={"xatol": 1e-13},
     )
     return float(fit.fun)
 
@@ -253,11 +254,8 @@ def _compute_hessian_2ac(
     Uses central differences with bounds checking to ensure tau remains positive
     during finite difference steps.
     """
-    # Ensure eps is small enough that tau - eps remains positive
-    # Use one-sided differences if tau is too small
-    tau_eps = min(eps, tau / 2) if tau > 2 * eps else tau / 2
-    if tau_eps < 1e-10:
-        raise ValueError("tau too small for stable Hessian computation")
+    # The diagonal stencil reaches two steps from the estimate.
+    tau_eps = min(eps, tau / 16)
 
     def nll(params):
         # Ensure tau stays positive
@@ -295,7 +293,7 @@ def _compute_hessian_2ac(
             nll_mm = nll(x_mm)
 
             # Check for invalid values
-            if any(np.isinf([nll_pp, nll_pm, nll_mp, nll_mm])):
+            if not np.all(np.isfinite([nll_pp, nll_pm, nll_mp, nll_mm])):
                 raise ValueError(
                     "Hessian computation encountered invalid likelihood values"
                 )
@@ -509,12 +507,11 @@ def twoac(
         result.p_value = float(p_val.item())
 
     # Compute confidence interval
-    if est["vcov"] is not None:
-        if statistic == "wald":
-            result.confint = _wald_confint_2ac(d_prime, se_d_prime, conf_level)
-        else:  # likelihood
-            result.confint = _profile_confint_2ac(
-                data, est["log_likelihood"], d_prime, se_d_prime, conf_level
-            )
+    if statistic == "likelihood":
+        result.confint = _profile_confint_2ac(
+            data, est["log_likelihood"], d_prime, se_d_prime, conf_level
+        )
+    elif est["vcov"] is not None:
+        result.confint = _wald_confint_2ac(d_prime, se_d_prime, conf_level)
 
     return result

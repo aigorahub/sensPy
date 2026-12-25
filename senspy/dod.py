@@ -544,9 +544,10 @@ def _numerical_gradient(func, x, eps: float = 1e-6) -> NDArray:
     return np.asarray(grad, dtype=float)
 
 
-def _numerical_hessian(func, x, eps: float = 1e-5) -> NDArray:
+def _numerical_hessian(func, x, eps: float | NDArray = 1e-5) -> NDArray:
     """Compute numerical Hessian using central differences."""
     x = np.asarray(x, dtype=float)
+    step = np.broadcast_to(eps, x.shape)
     n = len(x)
     hess = np.zeros((n, n))
 
@@ -557,17 +558,17 @@ def _numerical_hessian(func, x, eps: float = 1e-5) -> NDArray:
             x_mp = x.copy()
             x_mm = x.copy()
 
-            x_pp[i] += eps
-            x_pp[j] += eps
-            x_pm[i] += eps
-            x_pm[j] -= eps
-            x_mp[i] -= eps
-            x_mp[j] += eps
-            x_mm[i] -= eps
-            x_mm[j] -= eps
+            x_pp[i] += step[i]
+            x_pp[j] += step[j]
+            x_pm[i] += step[i]
+            x_pm[j] -= step[j]
+            x_mp[i] -= step[i]
+            x_mp[j] += step[j]
+            x_mm[i] -= step[i]
+            x_mm[j] -= step[j]
 
             hess[i, j] = (func(x_pp) - func(x_pm) - func(x_mp) + func(x_mm)) / (
-                4 * eps * eps
+                4 * step[i] * step[j]
             )
             hess[j, i] = hess[i, j]
 
@@ -681,30 +682,58 @@ def dod_fit(
         par = decode(result.x)
         convergence = 0 if result.success else result.status
 
-        if np.all(result.x > 1e-2):
-            if control.get_grad:
-                gradient = _numerical_gradient(objfun, par)
-                if control.do_warn:
-                    if not np.all(np.isfinite(gradient)):
-                        warn(
-                            "Cannot assess convergence: non-finite gradient",
-                            stacklevel=2,
-                        )
-                    elif np.max(np.abs(gradient)) > control.grad_tol:
-                        warn(
-                            f"Estimation failed with max(gradient) = "
-                            f"{np.max(np.abs(gradient)):.2g} "
-                            f"(grad_tol = {control.grad_tol:.2g})",
-                            stacklevel=2,
-                        )
+        lower = np.r_[np.full(threshold_count, 1e-8),
+                      np.zeros(len(start) - threshold_count)]
+        distance = result.x - lower
+        active = distance <= 64 * np.finfo(float).eps * np.maximum(1, np.abs(result.x))
+        step = 1e-5 * np.maximum(1, np.abs(result.x))
+        unidentified = case != "tau" and distance[-1] <= step[-1]
+        jacobian = np.eye(len(start))
+        jacobian[:threshold_count, :threshold_count] = np.tril(
+            np.ones((threshold_count, threshold_count))
+        )
 
-            if control.get_vcov:
-                hessian = _numerical_hessian(objfun, par)
+        def increment_objective(parameters: NDArray) -> float:
+            return float(objfun(decode(parameters)))
+
+        if control.get_grad:
+            increment_gradient = np.asarray(result.jac).copy()
+            for i in np.flatnonzero(~active):
+                increment = np.zeros_like(result.x)
+                increment[i] = min(1e-6, distance[i] / 4)
+                increment_gradient[i] = (
+                    increment_objective(result.x + increment)
+                    - increment_objective(result.x - increment)
+                ) / (2 * increment[i])
+            gradient = np.linalg.solve(jacobian.T, increment_gradient)
+            projected = np.where(active, np.minimum(increment_gradient, 0),
+                                 increment_gradient)
+            if control.do_warn:
+                if not np.all(np.isfinite(projected)):
+                    warn("Cannot assess convergence: non-finite gradient", stacklevel=2)
+                elif np.max(np.abs(projected)) > control.grad_tol:
+                    warn(
+                        f"Estimation failed with max(gradient) = "
+                        f"{np.max(np.abs(projected)):.2g} "
+                        f"(grad_tol = {control.grad_tol:.2g})",
+                        stacklevel=2,
+                    )
+
+        if control.get_vcov:
+            if np.any(active) or unidentified:
+                if control.do_warn:
+                    warn("Covariance unavailable at a parameter boundary", stacklevel=2)
+            else:
+                h_inc = _numerical_hessian(
+                    increment_objective, result.x, np.minimum(step, distance / 8)
+                )
                 try:
-                    if not np.all(np.isfinite(hessian)):
+                    if not np.all(np.isfinite(h_inc)):
                         raise np.linalg.LinAlgError("Non-finite Hessian")
-                    np.linalg.cholesky(hessian)
-                    vcov = np.linalg.inv(hessian)
+                    np.linalg.cholesky(h_inc)
+                    j_inverse = np.linalg.inv(jacobian)
+                    hessian = j_inverse.T @ h_inc @ j_inverse
+                    vcov = jacobian @ np.linalg.inv(h_inc) @ jacobian.T
                 except np.linalg.LinAlgError:
                     if control.do_warn:
                         warn(
@@ -849,6 +878,13 @@ def _wald_ci_dod(fit: DODFitResult, level: float = 0.95) -> tuple[float, float]:
     return (lower, upper)
 
 
+def _pearson_divergence(freq: NDArray, null_freq: NDArray) -> float:
+    difference = freq - null_freq
+    nonzero = difference != 0
+    with np.errstate(divide="ignore"):
+        return float(np.sum(difference[nonzero] ** 2 / null_freq[nonzero]))
+
+
 def dod(
     same: ArrayLike,
     diff: ArrayLike,
@@ -867,10 +903,10 @@ def dod(
     pairs of samples on an ordinal scale.
 
     The Pearson statistic compares fitted counts under the alternative
-    and null models. It agrees with the observed-count Pearson statistic
-    for two categories. For more categories it is a fitted-model
-    divergence with one degree of freedom under regular interior
-    conditions. Use likelihood at the boundary d_prime0 = 0.
+    and null models. With two categories it agrees with the observed-count
+    Pearson statistic when the alternative fit reproduces the observed
+    counts. The fitted-model divergence has one degree of freedom under
+    regular interior conditions. Use likelihood at the boundary d_prime0 = 0.
 
     Parameters
     ----------
@@ -948,10 +984,6 @@ def dod(
     # Compute standard errors
     se_d_prime = np.nan
     se_tau = np.full(nlev - 1, np.nan)
-    if fit.d_prime < 0.01 and control.get_vcov and control.do_warn:
-        import warnings
-
-        warnings.warn("d_prime < 0.01: standard errors are unavailable")
     if fit.vcov is not None and np.all(np.isfinite(fit.vcov)):
         se_all = np.sqrt(np.diag(fit.vcov))
         se_tau = se_all[:-1]
@@ -1037,10 +1069,7 @@ def dod(
                 [[np.sum(same_arr)], [np.sum(diff_arr)]]
             )
 
-            difference = freq - freq0
-            nonzero = difference != 0
-            with np.errstate(divide="ignore"):
-                divergence = np.sum(difference[nonzero] ** 2 / freq0[nonzero])
+            divergence = _pearson_divergence(freq, freq0)
             direction = np.sign(fit.d_prime - d_prime0)
             stat_value = 0.0 if direction == 0 else direction * np.sqrt(divergence)
             p_value = float(normal_pvalue(stat_value, alternative).item())
@@ -1272,6 +1301,14 @@ def dod_power(
     ValueError
         If inputs are invalid or incompatible.
 
+    Notes
+    -----
+    Wald inference is unreliable near zero d-prime. Converged near-zero
+    fits without a standard error count as non-rejections for "less" and
+    "two.sided", and for "greater" when the estimate is at or below the
+    null within numerical tolerance. Unusable fits are excluded with a
+    warning. Power is undefined when no simulation fits can be used.
+
     Examples
     --------
     >>> result = dod_power(d_primeA=1.0, sample_size=100, nsim=500)
@@ -1396,11 +1433,17 @@ def dod_power(
             # Wald test
             try:
                 fit = dod_fit(same_sim, diff_sim, control=ctrl)
+                if fit.convergence != 0:
+                    continue
                 if fit.vcov is not None and np.all(np.isfinite(fit.vcov)):
                     std_err = np.sqrt(fit.vcov[-1, -1])
                     if np.isfinite(std_err) and std_err > 0:
                         stat_value = (fit.d_prime - d_prime0) / std_err
                         pvals[i] = normal_pvalue(stat_value, alt).item()
+                        continue
+                at_or_below_null = fit.d_prime <= d_prime0 + 1e-5
+                if fit.d_prime <= .01 and (alt != "greater" or at_or_below_null):
+                    pvals[i] = 1.0
             except (ValueError, RuntimeError, np.linalg.LinAlgError):
                 # Optimization or numerical errors - skip this simulation
                 pass
@@ -1425,15 +1468,17 @@ def dod_power(
     valid_pvals = pvals[~np.isnan(pvals)]
     n_used = len(valid_pvals)
 
+    if n_used < nsim:
+        message = f"{nsim - n_used} of {nsim} simulation fits could not be used"
+        if n_used == 0:
+            message += "; power is not estimable"
+        warn(message, stacklevel=2)
     if n_used == 0:
         power = np.nan
         se_power = np.nan
     else:
         power = np.mean(valid_pvals < alpha)
-        if power == 0 or power == 1 or not np.isfinite(power):
-            se_power = np.nan
-        else:
-            se_power = np.sqrt(power * (1 - power) / n_used)
+        se_power = np.sqrt(power * (1 - power) / n_used)
 
     return DODPowerResult(
         power=power,

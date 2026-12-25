@@ -138,6 +138,7 @@ class BetaBinomialSummary:
     lr_association: tuple[float, float]
     method: str
     corrected: bool
+    double: bool = False
 
     @classmethod
     def from_result(
@@ -194,6 +195,11 @@ class BetaBinomialSummary:
                     else:
                         interval.update(pc=np.nan, pd=np.nan, d_prime=np.nan)
 
+        if not result.corrected:
+            estimates["pc"] = estimates["mu"]
+            std_errors["pc"] = std_errors["mu"]
+            ci_lower["pc"], ci_upper["pc"] = ci_lower["mu"], ci_upper["mu"]
+
         return cls(
             estimates=estimates,
             std_errors=std_errors,
@@ -205,6 +211,7 @@ class BetaBinomialSummary:
             lr_association=result.lr_association(),
             method=result.method,
             corrected=result.corrected,
+            double=result.double,
         )
 
     def __str__(self) -> str:
@@ -213,7 +220,8 @@ class BetaBinomialSummary:
         model_type = (
             "Chance-corrected beta-binomial" if self.corrected else "Beta-binomial"
         )
-        lines.append(f"{model_type} model for the {self.method} protocol")
+        protocol = f"double {self.method}" if self.double else self.method
+        lines.append(f"{model_type} model for the {protocol} protocol")
         lines.append(f"with {self.level * 100:.1f}% confidence intervals")
         lines.append("")
 
@@ -321,36 +329,42 @@ def _log_likelihood_corrected(
         Negative log-likelihood kernel (for minimization).
     """
     mu, gamma = params
+    if gamma == 0:
+        pc = p_guess + (1 - p_guess) * mu
+        return float(-np.sum(
+            x * (np.log(pc) - np.log(p_guess))
+            + (n - x) * (np.log1p(-pc) - np.log1p(-p_guess))
+        ))
+
     alpha, beta = _mu_gamma_to_alpha_beta(mu, gamma)
+    log_ratio = np.log1p(-p_guess) - np.log(p_guess)
+
+    if gamma < .01:
+        # The rising-factorial form avoids subtracting large log-beta terms.
+        j = np.arange(int(n.max()))
+        log_a = np.r_[0, np.cumsum(np.log(mu) + np.log1p(j / alpha))]
+        log_b = np.r_[0, np.cumsum(np.log1p(-mu) + np.log1p(j / beta))]
+        log_ab = np.r_[0, np.cumsum(np.log1p(j / (alpha + beta)))]
+
+        def log_beta_ratio(k: NDArray, failures: int) -> NDArray:
+            return np.asarray(log_a[k] + log_b[failures] - log_ab[k + failures])
+    else:
+        log_beta = special.betaln(alpha, beta)
+
+        def log_beta_ratio(k: NDArray, failures: int) -> NDArray:
+            return np.asarray(special.betaln(alpha + k, beta + failures) - log_beta)
 
     ll = 0.0
-    n_rows = len(x)
-
-    # Log of ratio for probability calculation: log((1-pGuess)/pGuess)
-    log_ratio = np.log(1 - p_guess) - np.log(p_guess)
-
-    for j in range(n_rows):
-        xj, nj = int(x[j]), int(n[j])
-        # Sum over possible true correct counts (i = number of true discriminations)
-        # Using log-space: log(choose(x,i)) + i*log(ratio) + log(beta(a+i, b+n-x))
-        # where log(beta(a,b)) = betaln(a,b)
-        log_terms = np.zeros(xj + 1)
-        for i in range(xj + 1):
-            log_coeff = (
-                special.gammaln(xj + 1)
-                - special.gammaln(i + 1)
-                - special.gammaln(xj - i + 1)
-            )
-            log_prob = i * log_ratio
-            log_beta = special.betaln(alpha + i, nj - xj + beta)
-            log_terms[i] = log_coeff + log_prob + log_beta
-
-        # Use logsumexp for numerically stable summation
-        ll += special.logsumexp(log_terms)
-
-    # Subtract the common Beta(alpha, beta) term (N times)
-    ll -= n_rows * special.betaln(alpha, beta)
-
+    for successes, trials in zip(x.astype(int), n.astype(int), strict=True):
+        k = np.arange(successes + 1)
+        log_choose = (
+            special.gammaln(successes + 1)
+            - special.gammaln(k + 1)
+            - special.gammaln(successes - k + 1)
+        )
+        ll += special.logsumexp(
+            log_choose + k * log_ratio + log_beta_ratio(k, trials - successes)
+        )
     return float(-ll)
 
 
@@ -384,7 +398,8 @@ def betabin(
     vcov : bool, default True
         Whether to compute the variance-covariance matrix.
     grad_tol : float, default 1e-4
-        Gradient tolerance for convergence warning.
+        Gradient tolerance scaled by the number of rows or magnitude
+        of the log-likelihood, whichever is larger.
 
     double : bool, default False
         Use the chance probability from the double protocol.
@@ -393,6 +408,10 @@ def betabin(
     -------
     BetaBinomialResult
         Fitted model result with coefficients, vcov, log-likelihood, etc.
+
+    Notes
+    -----
+    Dispersion is unidentified at mu = 0 or 1 and is reported as zero.
 
     Raises
     ------
@@ -425,8 +444,10 @@ def betabin(
     if np.any(x < 0) or np.any(x > n):
         raise ValueError("Successes must be between 0 and trials")
 
+    x, n = data.astype(np.float64).T
+
     # Validate start values
-    if any(s <= 1e-3 or s >= 1 - 1e-3 for s in start):
+    if len(start) != 2 or not all(0 < value < 1 for value in start):
         raise ValueError("start values must be in the open interval (0, 1)")
 
     # Get protocol info
@@ -436,7 +457,7 @@ def betabin(
     p_guess = link.p_guess
 
     # Set up bounds (log-space arithmetic allows small gamma values)
-    lower = np.array([1e-6, 1e-6])
+    lower = np.array([1e-6, 0.0 if corrected else 1e-6])
     upper = np.array([1 - 1e-6, 1 - 1e-6])
 
     # Define objective function
@@ -451,8 +472,11 @@ def betabin(
         x0=np.array(start),
         method="L-BFGS-B",
         bounds=list(zip(lower, upper, strict=True)),
-        options={"ftol": 1e-10, "gtol": 1e-8},
+        options={"ftol": 1e-13, "gtol": 1e-8},
     )
+
+    if not np.isfinite(result.fun) or not np.all(np.isfinite(result.x)):
+        raise RuntimeError("Beta-binomial optimization returned a non-finite fit")
 
     # The interior objectives omit constants shared by all parameter values.
     factor = np.sum(
@@ -494,7 +518,8 @@ def betabin(
                 2 * steps[i]
             )
 
-        if np.max(np.abs(grad)) > grad_tol:
+        scaled_tolerance = grad_tol * max(len(x), abs(log_lik), 1.0)
+        if np.max(np.abs(grad)) > scaled_tolerance:
             warnings.warn(
                 f"Optimizer terminated with max|gradient|: {np.max(np.abs(grad)):.2e}",
                 stacklevel=2,
@@ -506,7 +531,7 @@ def betabin(
     vcov_matrix = None
     if vcov and all(coef > lower) and all(coef < upper):
         # Compute Hessian numerically
-        hess = _compute_hessian(objective, coef)
+        hess = _compute_hessian(objective, coef, lower=lower)
         try:
             vcov_matrix = np.linalg.inv(hess)
         except np.linalg.LinAlgError:
@@ -533,9 +558,11 @@ def _compute_hessian(
     func: Callable[[NDArray[np.float64]], float],
     x: NDArray[np.float64],
     eps: float = 1e-5,
+    *,
+    lower: NDArray[np.float64] | float = 1e-6,
 ) -> NDArray[np.float64]:
     """Compute Hessian matrix numerically using finite differences."""
-    distance = np.minimum(x - 1e-6, 1 - 1e-6 - x)
+    distance = np.minimum(x - lower, 1 - 1e-6 - x)
     if np.any(distance <= 0):
         raise ValueError("Hessian requires interior parameters")
     steps = np.minimum(eps, 0.25 * distance)

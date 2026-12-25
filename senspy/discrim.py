@@ -13,7 +13,7 @@ from scipy import optimize, stats
 from senspy.core.base import DiscrimResult
 from senspy.core.types import Protocol, Statistic, parse_protocol
 from senspy.links import get_link, psy_deriv, psy_fun, psy_inv
-from senspy.utils import delimit, pc_to_pd, pd_to_pc
+from senspy.utils import pc_to_pd, pd_to_pc
 
 
 def _confint_profile(x: int, n: int, level: float = 0.95) -> tuple[float, float]:
@@ -169,8 +169,8 @@ def discrim(
             raise ValueError("'pd0' must be between 0 and 1")
         pc0 = pd_to_pc(pd0, p_guess)[0]
     elif d_prime0 is not None:
-        if d_prime0 < 0:
-            raise ValueError("'d_prime0' must be non-negative")
+        if not np.isfinite(d_prime0) or d_prime0 < 0:
+            raise ValueError("'d_prime0' must be finite and non-negative")
         pc0 = psy_fun(d_prime0, method=protocol, double=double)[0]
     else:
         d_prime0 = 0.0
@@ -263,10 +263,12 @@ def discrim(
 
     elif stat_type == Statistic.SCORE:
         # Score test (Wilson)
-        pc0_bounded = delimit(pc0, lower=1e-8, upper=1 - 1e-8)[0]
-        stat_value = (pc_hat - pc0_bounded) / np.sqrt(
-            pc0_bounded * (1 - pc0_bounded) / total
-        )
+        if pc_hat == pc0:
+            stat_value = 0.0
+        elif pc0 in (0.0, 1.0):
+            stat_value = np.inf if pc_hat > pc0 else -np.inf
+        else:
+            stat_value = (pc_hat - pc0) / np.sqrt(pc0 * (1 - pc0) / total)
 
         if test_lower == "difference":
             p_value = stats.norm.sf(stat_value)
@@ -281,8 +283,8 @@ def discrim(
         margin = (
             z * np.sqrt(pc_hat * (1 - pc_hat) / total + z**2 / (4 * total**2)) / denom
         )
-        ci_lower_pc = center - margin
-        ci_upper_pc = center + margin
+        ci_lower_pc = 0.0 if correct == 0 else center - margin
+        ci_upper_pc = 1.0 if correct == total else center + margin
 
     else:
         # Should not reach here if input validation is correct
