@@ -9,12 +9,18 @@ used in sensory discrimination:
 These functions correspond to utilities in sensR's utils.R file.
 """
 
-
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from senspy.core.base import RescaleResult
 from senspy.core.types import Protocol, parse_protocol
+
+
+def _probability_array(values: ArrayLike, name: str) -> NDArray[np.float64]:
+    array = np.atleast_1d(np.asarray(values, dtype=np.float64))
+    if np.any(~np.isfinite(array) | (array < 0) | (array > 1)):
+        raise ValueError(f"{name} must be in [0, 1]")
+    return array
 
 
 def pc_to_pd(
@@ -26,7 +32,7 @@ def pc_to_pd(
     Parameters
     ----------
     pc : array_like
-        Proportion correct. Values should be in [p_guess, 1].
+        Proportion correct. Values must be in [0, 1].
     p_guess : float
         Guessing probability (chance level).
 
@@ -50,15 +56,10 @@ def pc_to_pd(
     >>> pc_to_pd(0.6, p_guess=1/3)
     array([0.4])
     """
-    pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-
-    if not 0 <= p_guess <= 1:
-        raise ValueError(f"p_guess must be in [0, 1], got {p_guess}")
-
-    pd = (pc - p_guess) / (1 - p_guess)
-    pd = np.maximum(pd, 0.0)  # pd cannot be negative
-
-    return pd
+    probability = _probability_array(pc, "pc")
+    if not 0 <= p_guess < 1:
+        raise ValueError(f"p_guess must be in [0, 1), got {p_guess}")
+    return np.maximum((probability - p_guess) / (1 - p_guess), 0.0)
 
 
 def pd_to_pc(
@@ -92,14 +93,10 @@ def pd_to_pc(
     >>> pd_to_pc(0.4, p_guess=1/3)
     array([0.6])
     """
-    pd = np.atleast_1d(np.asarray(pd, dtype=np.float64))
-
+    probability = _probability_array(pd, "pd")
     if not 0 <= p_guess <= 1:
         raise ValueError(f"p_guess must be in [0, 1], got {p_guess}")
-
-    pc = p_guess + pd * (1 - p_guess)
-
-    return pc
+    return p_guess + probability * (1 - p_guess)
 
 
 def rescale(
@@ -149,7 +146,8 @@ def rescale(
     - d_prime = psyinv(pc, method)
     - pd = (pc - p_guess) / (1 - p_guess)
 
-    Standard errors are propagated using the delta method.
+    Standard errors are propagated using the delta method. An inverse-link
+    standard error is undefined at a d-prime estimate of zero.
 
     Examples
     --------
@@ -181,87 +179,57 @@ def rescale(
     protocol = parse_protocol(method)
     p_guess = get_link(protocol, double=double).p_guess
 
-    # Convert to arrays
     if pc is not None:
-        pc = np.atleast_1d(np.asarray(pc, dtype=np.float64))
-        if se is not None:
-            se = np.atleast_1d(np.asarray(se, dtype=np.float64))
-            se_pc = se
-    elif pd is not None:
-        pd = np.atleast_1d(np.asarray(pd, dtype=np.float64))
-        if se is not None:
-            se = np.atleast_1d(np.asarray(se, dtype=np.float64))
-            se_pd = se
-    else:  # d_prime is not None
-        d_prime = np.atleast_1d(np.asarray(d_prime, dtype=np.float64))
-        if se is not None:
-            se = np.atleast_1d(np.asarray(se, dtype=np.float64))
-            se_d_prime = se
-
-    # Initialize standard errors as None
-    se_pc_out = None
-    se_pd_out = None
-    se_d_prime_out = None
-
-    # Compute conversions
-    if pc is not None:
-        # pc -> pd, d_prime
-        # Restrict pc to be >= p_guess
-        pc_adj = np.maximum(pc, p_guess)
-        pd_out = pc_to_pd(pc_adj, p_guess)
-        d_prime_out = psy_inv(pc_adj, method=protocol, double=double)
-        pc_out = pc_adj
-
-        if se is not None:
-            se_pc_out = se.copy()
-            # Where pc was below p_guess, SE is undefined
-            se_pc_out[pc < p_guess] = np.nan
-            se_pd_out = se_pc_out / (1 - p_guess)
-            # SE of d_prime via delta method: se_d = se_pc / |d(pc)/d(d')|
-            deriv = psy_deriv(d_prime_out, method=protocol, double=double)
-            se_d_prime_out = se_pc_out / deriv
-
-    elif pd is not None:
-        # pd -> pc, d_prime
-        pc_out = pd_to_pc(pd, p_guess)
-        d_prime_out = psy_inv(pc_out, method=protocol, double=double)
-        pd_out = pd
-
-        if se is not None:
-            se_pd_out = se.copy()
-            se_pc_out = se_pd_out * (1 - p_guess)
-            deriv = psy_deriv(d_prime_out, method=protocol, double=double)
-            se_d_prime_out = se_pc_out / deriv
-
-    else:  # d_prime is not None
-        # d_prime -> pc, pd
-        d_prime = np.maximum(d_prime, 0.0)  # d_prime cannot be negative
-        pc_out = psy_fun(d_prime, method=protocol, double=double)
+        pc_in = _probability_array(pc, "pc")
+        pc_out = np.maximum(pc_in, p_guess)
         pd_out = pc_to_pd(pc_out, p_guess)
-        d_prime_out = d_prime
+        d_prime_out = psy_inv(pc_out, method=protocol, double=double)
+    elif pd is not None:
+        pd_out = _probability_array(pd, "pd")
+        pc_out = pd_to_pc(pd_out, p_guess)
+        d_prime_out = psy_inv(pc_out, method=protocol, double=double)
+    else:
+        assert d_prime is not None
+        d_prime_out = np.maximum(
+            np.atleast_1d(np.asarray(d_prime, dtype=np.float64)), 0.0
+        )
+        pc_out = psy_fun(d_prime_out, method=protocol, double=double)
+        pd_out = pc_to_pd(pc_out, p_guess)
 
-        if se is not None:
-            se_d_prime_out = se.copy()
-            deriv = psy_deriv(d_prime_out, method=protocol, double=double)
-            se_pc_out = se_d_prime_out * deriv
-            se_pd_out = se_pc_out / (1 - p_guess)
-
-    # Return scalar if input was scalar
-    if pc_out.size == 1:
-        pc_out = float(pc_out[0])
-        pd_out = float(pd_out[0])
-        d_prime_out = float(d_prime_out[0])
-        if se_pc_out is not None:
-            se_pc_out = float(se_pc_out[0])
-            se_pd_out = float(se_pd_out[0])
-            se_d_prime_out = float(se_d_prime_out[0])
-
-    return RescaleResult(
-        pc=pc_out,
-        pd=pd_out,
-        d_prime=d_prime_out,
+    result = RescaleResult(
+        pc=_scalar_if_single(pc_out),
+        pd=_scalar_if_single(pd_out),
+        d_prime=_scalar_if_single(d_prime_out),
         method=protocol,
-        se_pc=se_pc_out,
-        se_pd=se_pd_out,
-        se_d_prime=se_d_prime_out,
     )
+    if se is None:
+        return result
+
+    standard_error = np.broadcast_to(np.asarray(se, dtype=np.float64), pc_out.shape)
+    derivative = psy_deriv(d_prime_out, method=protocol, double=double)
+    if d_prime is not None:
+        se_d_prime = standard_error
+        se_pc = se_d_prime * derivative
+        se_pd = se_pc / (1 - p_guess)
+    else:
+        if pc is not None:
+            se_pc = np.where(pc_in < p_guess, np.nan, standard_error)
+            se_pd = se_pc / (1 - p_guess)
+        else:
+            se_pd = standard_error
+            se_pc = se_pd * (1 - p_guess)
+        se_d_prime = np.divide(
+            se_pc,
+            derivative,
+            out=np.full_like(se_pc, np.nan),
+            where=(d_prime_out > 0) & (derivative > 0),
+        )
+
+    result.se_pc = _scalar_if_single(se_pc)
+    result.se_pd = _scalar_if_single(se_pd)
+    result.se_d_prime = _scalar_if_single(se_d_prime)
+    return result
+
+
+def _scalar_if_single(values: NDArray[np.floating]) -> float | NDArray[np.floating]:
+    return float(values.flat[0]) if values.size == 1 else values

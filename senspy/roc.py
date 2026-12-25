@@ -100,10 +100,10 @@ def sdt(
         cp_clipped = np.clip(cp, min_p, max_p)
 
         if method == "probit":
-            return stats.norm.ppf(cp_clipped)
+            return np.asarray(stats.norm.ppf(cp_clipped), dtype=np.float64)
         else:  # logit
             # logit(p) = log(p / (1-p))
-            return np.log(cp_clipped / (1 - cp_clipped))
+            return np.asarray(np.log(cp_clipped / (1 - cp_clipped)), dtype=np.float64)
 
     # Apply transform to each row (pass total count for correction)
     n_signal = int(table[0, :].sum())
@@ -258,6 +258,9 @@ class ROCResult:
     upper: NDArray[np.float64] | None = None
     d_prime: float = 0.0
     scale: float = 1.0
+    se_d: float | None = None
+    se_type: Literal["CI", "SE"] = "CI"
+    ci_alpha: float = 0.05
 
 
 def roc(
@@ -322,12 +325,15 @@ def roc(
     # Validate inputs
     if not np.isfinite(d):
         raise ValueError("d must be a finite number")
-    if scale <= 0:
+    if not np.isfinite(scale) or scale <= 0:
         raise ValueError("scale must be positive")
     if n_points < 2:
         raise ValueError("n_points must be at least 2")
     if se_type not in ("CI", "SE"):
         raise ValueError("se_type must be 'CI' or 'SE'")
+
+    if not 0 < ci_alpha < 1:
+        raise ValueError("ci_alpha must be between 0 and 1")
 
     if se_d is not None:
         if not np.isfinite(se_d) or se_d < 0:
@@ -336,10 +342,8 @@ def roc(
     # Generate FPR values
     fpr = np.linspace(0, 1, n_points)
 
-    # Compute z-scores of FPR (avoiding infinities at 0 and 1)
-    # Use small offset to avoid -inf and +inf
-    fpr_safe = np.clip(fpr, 1e-10, 1 - 1e-10)
-    z_fpr = stats.norm.ppf(fpr_safe)
+    # The infinite endpoint quantiles yield exactly 0 and 1 on the TPR scale.
+    z_fpr = stats.norm.ppf(fpr)
 
     # Compute TPR
     tpr = stats.norm.cdf((z_fpr + d) / scale)
@@ -364,4 +368,7 @@ def roc(
         upper=upper,
         d_prime=d,
         scale=scale,
+        se_d=se_d,
+        se_type=se_type,
+        ci_alpha=ci_alpha,
     )

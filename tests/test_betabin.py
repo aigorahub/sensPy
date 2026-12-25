@@ -264,17 +264,13 @@ class TestBetabinNumericalStability:
         nll = _log_likelihood_corrected(params, x, n, p_guess)
         assert np.isfinite(nll), f"Got non-finite value: {nll}"
 
-    def test_very_small_gamma_corrected_model(self):
-        """Test corrected model fitting with low dispersion data."""
-        # Data with low variability (should result in small gamma)
-        x = np.array([5, 5, 5, 5, 5, 5, 5, 5, 5, 5])
-        n = np.array([10, 10, 10, 10, 10, 10, 10, 10, 10, 10])
-        data = np.column_stack([x, n])
-
-        # Should fit without numerical errors
-        result = betabin(data, method="duotrio", corrected=True)
+    def test_zero_dispersion_corrected_model(self):
+        """An exactly binomial fit agrees with the sensR boundary solution."""
+        data = np.tile([5, 10], (10, 1))
+        with pytest.warns(UserWarning, match="boundary"):
+            result = betabin(data, method="duotrio", corrected=True)
         assert np.isfinite(result.log_likelihood)
-        assert 0 < result.gamma < 1
+        assert result.mu == result.gamma == 0
 
 
 class TestBetabinLogLikelihood:

@@ -58,6 +58,8 @@ def plot_roc(
     show_auc: bool = True,
     width: int = 600,
     height: int = 500,
+    *,
+    se_type: Literal["CI", "SE"] = "CI",
 ) -> go.Figure:
     """Plot ROC curve with optional confidence bands.
 
@@ -76,6 +78,8 @@ def plot_roc(
         Number of points on the curve.
     ci_alpha : float, default 0.05
         Alpha level for confidence interval.
+    se_type : {'CI', 'SE'}, default 'CI'
+        Display a confidence interval or a one-standard-error band.
     title : str, default "ROC Curve"
         Plot title.
     show_diagonal : bool, default True
@@ -109,12 +113,16 @@ def plot_roc(
         upper = roc_result.upper
         d = roc_result.d_prime
         scale = roc_result.scale
+        se_d = roc_result.se_d
+        ci_alpha = roc_result.ci_alpha
+        se_type = roc_result.se_type
     elif d_prime is not None:
         result = compute_roc(
             d=d_prime,
             se_d=se_d,
             scale=scale,
             n_points=n_points,
+            se_type=se_type,
             ci_alpha=ci_alpha,
         )
         fpr = result.fpr
@@ -137,7 +145,7 @@ def plot_roc(
                 fillcolor=COLORS["ci_fill"],
                 line=dict(color="rgba(255,255,255,0)"),
                 hoverinfo="skip",
-                name=f"{int((1 - ci_alpha) * 100)}% CI",
+                name=f"{1 - ci_alpha:.0%} CI" if se_type == "CI" else "±1 SE",
                 showlegend=True,
             )
         )
@@ -169,10 +177,12 @@ def plot_roc(
 
     # Compute and display AUC
     if show_auc:
-        auc_result = compute_auc(d=d, se_d=se_d, scale=scale, ci_alpha=ci_alpha)
+        auc_alpha = ci_alpha if se_type == "CI" else float(2 * stats.norm.sf(1))
+        auc_result = compute_auc(d=d, se_d=se_d, scale=scale, ci_alpha=auc_alpha)
         auc_text = f"AUC = {auc_result.value:.3f}"
         if auc_result.lower is not None:
-            auc_text += f"<br>[{auc_result.lower:.3f}, {auc_result.upper:.3f}]"
+            label = f"{1 - ci_alpha:.0%} CI" if se_type == "CI" else "±1 SE"
+            auc_text += f"<br>{label} [{auc_result.lower:.3f}, {auc_result.upper:.3f}]"
 
         fig.add_annotation(
             x=0.95,
@@ -346,7 +356,9 @@ def plot_psychometric_comparison(
                 mode="lines",
                 name=f"{method} (Pg={link.p_guess:.2f})",
                 line=dict(color=color, width=2),
-                hovertemplate=f"{method}<br>d' = %{{x:.2f}}<br>Pc = %{{y:.3f}}<extra></extra>",
+                hovertemplate=(
+                    f"{method}<br>d' = %{{x:.2f}}<br>Pc = %{{y:.3f}}<extra></extra>"
+                ),
             )
         )
 
@@ -404,7 +416,7 @@ def plot_sdt_distributions(
     if title is None:
         title = f"Signal Detection Theory (d' = {d_prime:.2f})"
 
-    x = np.linspace(-4, d_prime + 4, 500)
+    x = np.linspace(min(0, d_prime) - 4, max(0, d_prime) + 4, 500)
     noise_dist = stats.norm.pdf(x, loc=0)
     signal_dist = stats.norm.pdf(x, loc=d_prime)
 
@@ -535,17 +547,17 @@ def plot_profile_likelihood(
         )
     )
 
-    # Add confidence level lines
+    # Add confidence level lines on the displayed scale.
     for level in levels:
-        cutoff = np.exp(-stats.chi2.ppf(level, df=1) / 2)
-        if relative:
-            fig.add_hline(
-                y=cutoff,
-                line_dash="dot",
-                line_color=COLORS["reference"],
-                annotation_text=f"{int(level * 100)}% CI",
-                annotation_position="right",
-            )
+        log_drop = stats.chi2.ppf(level, df=1) / 2
+        cutoff = np.exp(-log_drop) if relative else max_ll - log_drop
+        fig.add_hline(
+            y=cutoff,
+            line_dash="dot",
+            line_color=COLORS["reference"],
+            annotation_text=f"{level:.0%} CI",
+            annotation_position="right",
+        )
 
     # Mark MLE
     mle_idx = np.argmax(ll_values)
@@ -580,6 +592,8 @@ def plot_power_curve(
     title: str = "Power Curve",
     width: int = 600,
     height: int = 450,
+    *,
+    alpha: float = 0.05,
 ) -> go.Figure:
     """Plot power as a function of effect size (d-prime).
 
@@ -597,6 +611,8 @@ def plot_power_curve(
         Figure width in pixels.
     height : int, default 450
         Figure height in pixels.
+    alpha : float, default 0.05
+        Significance level shown as a horizontal reference line.
 
     Returns
     -------
@@ -631,10 +647,10 @@ def plot_power_curve(
 
     # Add alpha line
     fig.add_hline(
-        y=0.05,
+        y=alpha,
         line_dash="dot",
         line_color=COLORS["reference"],
-        annotation_text="α = 0.05",
+        annotation_text=f"α = {alpha:g}",
         annotation_position="right",
     )
 
@@ -684,6 +700,9 @@ def plot_sample_size_curve(
     """
     p_values = np.asarray(power_values)
     n_values = np.asarray(sample_sizes)
+    order = np.argsort(p_values, kind="stable")
+    p_values = p_values[order]
+    n_values = n_values[order]
 
     fig = go.Figure()
 
